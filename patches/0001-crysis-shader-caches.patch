@@ -1,0 +1,378 @@
+diff --git a/dm/gfx/tools/shader_split.py b/dm/gfx/tools/shader_split.py
+index 8051d596..31982179 100644
+--- a/dm/gfx/tools/shader_split.py
++++ b/dm/gfx/tools/shader_split.py
+@@ -69,6 +69,7 @@
+ #   · SHADERS\0 (DrinkBox Studios, Guacamelee! STCE / Guacamelee! 2): indexed whole-file shader container (shaders.dat.nx) with string table, uniform descriptors, per-shader {header, uniforms, code area, control section} blobs and trailing 29-byte entry table; see dbx_shaders
+ #   · BSA (Bethesda's Creation Engine, Skyrim): .fxp packs with separate vertex, pixel and compute records, each holding NVN control and code sections; see bsa_shaders
+ #   · PPKG (Kylotonn's KT Engine, WRC Generations): LZ4-compressed .PFX effects containing NVN code areas followed by their control sections; see ppkg_shaders
++#   · CPCK (CryEngine, Crysis 2 / 3 Remastered): shader cache files (.fxcb) inside backslash-named .pak zip archives, v10 tail directory, Okumura space-filled LZSS, bare GLSLC code + control records, see local_zip_member and cpck_shaders
+ #   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
+ # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
+ #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
+@@ -2090,11 +2091,42 @@ def viper_zip_member(z, info):
+     if zlib.crc32(out) & 0xFFFFFFFF != info.CRC: red(f'{info.filename}: CRC mismatch after the LZ4 chunks')
+     return bytes(out)
+ 
++def local_zip_member(z, info):
++    """A member whose local header spells its name with backslashes where the central directory has slashes (CryEngine's .pak files in Crysis 2 and 3 Remastered:
++    'config\\CVarGroups\\sys_spec_Full.cfg' against 'config/CVarGroups/sys_spec_Full.cfg'), which zipfile refuses as a name mismatch: read from the local header
++    with the same checks zipfile makes otherwise (the names equal once the separators are, stored or Deflate, the size and the CRC)"""
++    if info.flag_bits & 1: red(f'{info.filename}: encrypted member')
++    z.fp.seek(info.header_offset); h = z.fp.read(30)
++    if len(h) < 30 or h[:4] != ZIP: red(f'{z.filename or "zip"}/{info.filename}: no local header at {info.header_offset:#x}')
++    flags, method = struct.unpack_from('<HH', h, 6)
++    if method != info.compress_type: red(f'{info.filename}: local header compression method {method} differs from directory {info.compress_type}')
++    nlen, xlen = struct.unpack_from('<HH', h, 26)
++    local = z.fp.read(nlen)
++    if len(local) != nlen: red(f'{info.filename}: truncated local header name')
++    try: local_name = local.decode('utf-8' if flags & 0x800 else (getattr(z, 'metadata_encoding', None) or 'cp437'))
++    except UnicodeDecodeError: red(f'{info.filename}: undecodable local header name {local!r}')
++    if local_name.replace('\\', '/') != info.orig_filename.replace('\\', '/'):
++        red(f'{info.filename}: the local header names {local!r}')
++    z.fp.seek(info.header_offset + 30 + nlen + xlen); d = z.fp.read(info.compress_size)
++    if info.compress_type == 0: out = d[:info.file_size]
++    elif info.compress_type == 8:
++        dec = zlib.decompressobj(-15)
++        try: out = dec.decompress(d, info.file_size + 1)
++        except zlib.error as e: red(f'{info.filename}: invalid Deflate stream ({e})')
++        if not dec.eof: red(f'{info.filename}: incomplete or oversized Deflate stream')
++    else: red(f'{info.filename}: compression method {info.compress_type}, not stored or Deflate')
++    if len(out) != info.file_size or zlib.crc32(out) & 0xFFFFFFFF != info.CRC: red(f'{info.filename}: {len(out)} of {info.file_size} bytes, or a CRC mismatch, from the local header')
++    return out
++
+ def zip_member(z, name, viper=False):
+     """Standard ZIP reads use the member's original size and verify its CRC, including Saber's stored members with alignment padding; Star Fox's VZIP uses viper_zip_member."""
+     info = z.getinfo(name)
+     if viper and info.compress_type == 0 and info.compress_size != info.file_size: return viper_zip_member(z, info)
+-    return z.read(info)
++    import zipfile
++    try: return z.read(info)
++    except zipfile.BadZipFile as e:
++        if 'File name in directory' not in str(e): raise
++        return local_zip_member(z, info)
+ 
+ 
+ def saber_sdc_blocks(d, label, combined):
+@@ -2245,6 +2277,20 @@ def zip_jobs(files, parts=64):
+         if cur: jobs.append((p, r, (ZIP, tuple(cur))))
+     return jobs, {p for p, _, _ in zs}
+ 
++def zip_bad_crc_member(z, name):
++    """The bytes of a member whose CRC is wrong although its stream reaches its end (Crysis Remastered: eight terrain picture tiles in four levels' terraintexture.pak, three of them 3 to 7 bytes
++    off their size; the RomFS passes Nintendo's hashes, so they are wrong in the game as sold), or None"""
++    info = z.getinfo(name)
++    z.fp.seek(info.header_offset); h = z.fp.read(30)
++    if len(h) < 30 or h[:4] != ZIP or info.flag_bits & 1: return None
++    z.fp.seek(info.header_offset + 30 + sum(struct.unpack_from('<HH', h, 26))); d = z.fp.read(info.compress_size)
++    if info.compress_type == 8:
++        dec = zlib.decompressobj(-15)
++        try: d = dec.decompress(d, info.file_size + 0x1000)
++        except zlib.error: return None
++        return d if dec.eof else None
++    return d if info.compress_type == 0 and len(d) == info.file_size else None
++
+ def zip_shaders(path, rel, names, out):
+     """A range of zip members (zip_jobs), each inflated and scanned like a loose file: scan_blob, then whole GLSLC outputs (Portal's .nvsb files: a 0x60-byte 'NVSB' header, then one
+     GLSLC output of a vertex and a pixel shader)"""
+@@ -2253,7 +2299,10 @@ def zip_shaders(path, rel, names, out):
+         source.seek(0)
+         viper = source.read(4) == VZIP
+         for nm in names:
+-            d = zip_member(z, nm, viper)
++            try: d = zip_member(z, nm, viper)
++            except zipfile.BadZipFile as e:
++                if 'Bad CRC-32' not in str(e) or not nm.lower().endswith('.raw') or (d := zip_bad_crc_member(z, nm)) is None or CTL_MAGIC in d or GFX_MAGIC in d: raise
++                print(f'/{rel}/{nm}: the CRC is wrong in the archive; raw picture data to its end and no shader in it, so left out', flush=True); continue
+             label = f'/{rel}/{nm}'
+             name = nm.replace('\\', '/').rsplit('/', 1)[-1].lower()
+             if name == 'shadercachenx.sdc' or name.startswith(('common_nx64_', 'nx64_')) and name.endswith('.sdc'):
+@@ -5419,9 +5468,55 @@ def pak2_shaders(d, label):
+         found.extend(glslc_shaders(body, where, offsets=(0,)))
+     return found
+ 
++CPCK = b'CPCK'
++
++def cry_lzss(src, n, label):
++    """CryEngine's LZSS (Okumura's: a flag byte per 8 items, bit set = a literal, else a 12-bit position and a 4-bit length + 3 in a 4 KB ring that starts at 4078, filled with
++    spaces) → n bytes. The fill matters: a record's first references reach into ring bytes nothing wrote yet, and with zeros there a shader came out with 0x00 where the game has 0x20
++    (control +0x0c and +0x70c, or one byte of the code: another key, so "not in the shader map")"""
++    ring, r, out, i, flags = bytearray(b' ' * 4096), 4078, bytearray(), 0, 0
++    while len(out) < n and i < len(src):
++        flags >>= 1
++        if not flags & 0x100: flags = src[i] | 0xff00; i += 1
++        if flags & 1:
++            if i >= len(src): break
++            out.append(src[i]); ring[r] = src[i]; r = (r + 1) & 4095; i += 1
++        else:
++            if i + 1 >= len(src): break
++            pos, ln = src[i] | (src[i + 1] & 0xf0) << 4, (src[i + 1] & 0x0f) + 3; i += 2
++            for k in range(ln):
++                c = ring[(pos + k) & 4095]; out.append(c); ring[r] = c; r = (r + 1) & 4095
++    if len(out) != n: red(f'{label}: LZSS gives {len(out)} of {n} bytes')
++    return bytes(out)
++
++def cpck_shaders(d, label):
++    """CryEngine's shader cache files (.fxcb / .cfxb in Crysis 2 and 3 Remastered, Switch, Saber's port): 'CPCK', u32 version (10), u32 entry count, u32 directory offset; the directory has
++    12 bytes an entry: u32 name hash, u32 size (low 24 bits; 0x80 in the top byte = compressed), u32 offset. A compressed entry is a u32 size and CryEngine's LZSS (cry_lzss). An entry holds one
++    shader as a bare GLSLC record, no BNSH around it: the code area (magic 0x12345678 first, as long as the control section's +0x704) immediately before the control section (0x98761234)"""
++    out = []
++    if len(d) < 16: return out
++    ver, n, diroff = struct.unpack_from('<3I', d, 4)
++    if ver != 10 or not 16 <= diroff or diroff + 12 * n != len(d): return out   # another CPCK file with no such directory at its end (the caches' lookupdata.bin): no shaders
++    for k in range(n):
++        h, size, off = field(d, '<3I', diroff + 12 * k, label)
++        size, packed = size & 0xffffff, size >> 31
++        if off < 16 or off + size > diroff: red(f'{label}: CPCK entry {h:#010x} lies outside the data area')
++        if packed and size < 4: red(f'{label}: compressed CPCK entry {h:#010x} is shorter than its 4-byte decoded size')
++        e = cry_lzss(d[off + 4:off + size], field(d, '<I', off, label)[0], f'{label}#{h:08x}') if packed else d[off:off + size]
++        for m in re.finditer(re.escape(CTL_MAGIC), e):
++            c = m.start()
++            if c + 0x708 > len(e): continue
++            nctl, ncode = struct.unpack_from('<I', e, c + 0x20)[0], struct.unpack_from('<I', e, c + 0x704)[0]
++            if not 0 < ncode <= c or c + nctl > len(e): continue
++            ctl, code = e[c:c + nctl], e[c - ncode:c]
++            st = glslc_stage(ctl, code)
++            if st and not check(label, st, ctl, code): out.append((f'{label}#CPCK{h:08x}', st, ctl, code))
++    return out
++
+ def scan_blob(d, label, out, depth=0, left=None):
+     if depth > NEST: red(f'{label}: archives nested more than {NEST} deep')
+     if d[:4] == VFS2: out.extend(vfs2_shaders(d, label)); return
++    if d[:4] == CPCK: out.extend(cpck_shaders(d, label)); return
+     if d[:4] == b'SHN!': out.extend(shn_shaders(d, label)); return
+     if d[:12] == ANVIL_CODE: out.extend(anvil_shaders(d, label)); return   # Anvil's ShaderDataNVN.bin: shader records from its first byte
+     if bytes(d[:4]) in NXSH_STAGES: out.append(nxsh_shader(d, 0, label, strict=True)); return
+@@ -5554,7 +5649,7 @@ def pixel_input_cover(shaders):
+         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
+     return cover
+ 
+-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#NVN@', '#SDC@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
++SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#NVN@', '#SDC@', '#CPCK')   # sources whose every shader is a program of one stage: GLSLC outputs, CryEngine's CPCK caches (one stage per entry; Crysis 2 Remastered's HDR final-scene and stars pipelines did not link without the cover), Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+ # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
+ # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
+ # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
+@@ -6503,7 +6598,7 @@ def scan_file_in(args):
+     # Containers the generic prefilter below would drop, read whole by scan_blob: Monolith's, which it also ships loose, without an ARH/ARD archive (Xenoblade DE;
+     # DRSM model streams contain several embedded XBC1 resources; DMPA model packages (.wimdo) keep plain HCPS programs beside the model: 18 of Xenoblade DE's, the only copy
+     # of 14 shaders its Switch 2 Edition's prologue draws with), and Phyre's effects and FFX/X-2's loose programs, their two lengths before the code (phyre_shaders)
+-    if d[:4] in (b'HCPS', b'xbc1', b'DRSM', b'DMPA', b'RYHP') or d[:8] in (b'cmp\0zlib', DBX) or d[8:12] == GFX_MAGIC:
++    if d[:4] in (b'HCPS', b'xbc1', b'DRSM', b'DMPA', b'RYHP', CPCK) or d[:8] in (b'cmp\0zlib', DBX) or d[8:12] == GFX_MAGIC:
+         scan_blob(d, '/' + rel, found)
+         return rel, uniq_keys(found), var_pairs(found), trees
+     if head[:4] != ZSTD_MAGIC and head[4:8] in (ZSTD_MAGIC, LZ4_FRAME_MAGIC): d = unsized(d, '/' + rel)   # HAL's .cmp containers (Kirby and the Forgotten Land: 7,201 of them, 5,121 zstd frames with 19,364 BNSH inside and 2,080 LZ4 frames). Read raw, the split found 121 shaders and the game asked for 900 it did not have ("[RED] shader ... is not in the shader map")
+diff --git a/dm/tools/tests/test_split_cpck.py b/dm/tools/tests/test_split_cpck.py
+new file mode 100644
+index 00000000..18887884
+--- /dev/null
++++ b/dm/tools/tests/test_split_cpck.py
+@@ -0,0 +1,191 @@
++"""shader_split: CryEngine's .pak archives (zip members whose local header spells the name with backslashes, local_zip_member) and its CPCK shader caches (.fxcb:
++an entry directory at the end, LZSS-compressed entries, one bare GLSLC record each, cpck_shaders). No game files needed."""
++import io
++import struct
++import sys
++import tempfile
++import unittest
++import zipfile
++import zlib
++from pathlib import Path
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'fuzz'))
++import fuzz_shader_split as fz
++
++ss = fz.ss
++
++
++def backslash_zip(members, method=zipfile.ZIP_DEFLATED):
++    """A zip whose central directory has slashes and whose local headers have backslashes, as CryEngine's resource compiler writes them"""
++    b = io.BytesIO()
++    with zipfile.ZipFile(b, 'w', method) as z:
++        for name, data in members: z.writestr(name, data)
++    d = bytearray(b.getvalue())
++    with zipfile.ZipFile(io.BytesIO(bytes(d))) as z:
++        for i in z.infolist():
++            n = struct.unpack_from('<H', d, i.header_offset + 26)[0]
++            at = i.header_offset + 30
++            d[at:at + n] = d[at:at + n].replace(b'/', b'\\')
++    return bytes(d)
++
++
++def literals(data):
++    """CryEngine's LZSS with every item a literal: a 0xff flag byte before each 8"""
++    out = bytearray()
++    for o in range(0, len(data), 8): out += b'\xff' + data[o:o + 8]
++    return bytes(out)
++
++
++def cpck(entries, packed=True):
++    """'CPCK', version 10, the entry count, the directory offset; entries from +0x10 (a compressed one: u32 size, then LZSS), the directory of 12-byte entries at the end"""
++    body, dirs = bytearray(), bytearray()
++    for h, e in entries:
++        off = 16 + len(body)
++        blob = struct.pack('<I', len(e)) + literals(e) if packed else e
++        body += blob
++        dirs += struct.pack('<3I', h, len(blob) | (0x8c << 24 if packed else 0), off)
++    return b'CPCK' + struct.pack('<3I', 10, len(entries), 16 + len(body)) + bytes(body) + bytes(dirs)
++
++
++def record(ncode=0x100, nctl=0x780, lead=b'\x01\x01\0\0' + bytes(0x68)):
++    """A bare GLSLC record as the caches hold it: a lead-in, the code area (magic 0x12345678 first), then the control section (0x98761234, its length at +0x20, the code length at +0x704)"""
++    code = ss.GFX_MAGIC + bytes(ncode - 4)
++    ctl = bytearray(nctl); ctl[:4] = ss.CTL_MAGIC
++    struct.pack_into('<I', ctl, 0x20, nctl); struct.pack_into('<I', ctl, 0x704, ncode)
++    return lead + code + bytes(ctl), code, bytes(ctl)
++
++
++def stage_record(stage, lead=b'\x01\x01\0\0' + bytes(0x68)):
++    ctl, code = stage
++    return lead + code + ctl
++
++
++class CryLzss(unittest.TestCase):
++    def test_literals_and_a_reference(self):
++        # 8 literals land at ring 4078..4085; a reference to 4078 of length 3 repeats the first three
++        src = b'\xff' + b'ABCDEFGH' + b'\x00' + bytes([4078 & 0xff, (4078 >> 8) << 4 | 0])
++        self.assertEqual(ss.cry_lzss(src, 11, 'test'), b'ABCDEFGHABC')
++
++    def test_reference_into_the_unwritten_ring(self):   # Okumura's ring starts filled with spaces: with zeros, Crysis 3 Remastered's colour chart shader had another key
++        src = b'\xfd' + b'A' + bytes([0x00, 0x01]) + b'B'   # literal, 4 bytes from the ring's start (spaces), literal
++        self.assertEqual(ss.cry_lzss(src, 6, 'test'), b'A    B')
++
++    def test_short_input_is_red(self):
++        with self.assertRaises(SystemExit): ss.cry_lzss(literals(b'ABCD'), 8, 'test')
++
++
++class BackslashZip(unittest.TestCase):
++    def test_members_read_from_the_local_header(self):
++        for method in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
++            with self.subTest(method=method):
++                data = bytes(range(256)) * 40
++                d = backslash_zip([('shadercache/nx/cgpshaders/a@b.fxcb', data), ('config/x.cfg', b'r_x=1'), ('config/empty.cfg', b'')], method)
++                with zipfile.ZipFile(io.BytesIO(d)) as z:
++                    with self.assertRaises(zipfile.BadZipFile): z.read('config/x.cfg')   # what zipfile alone does
++                    self.assertEqual(ss.zip_member(z, 'shadercache/nx/cgpshaders/a@b.fxcb', False), data)
++                    self.assertEqual(ss.zip_member(z, 'config/x.cfg', False), b'r_x=1')
++                    self.assertEqual(ss.zip_member(z, 'config/empty.cfg', False), b'')
++
++    def test_another_name_is_red(self):
++        d = bytearray(backslash_zip([('a/b.txt', b'x')]))
++        d[30:37] = b'a\\c.txt'
++        with zipfile.ZipFile(io.BytesIO(bytes(d))) as z, self.assertRaises(SystemExit): ss.zip_member(z, 'a/b.txt', False)
++
++    def test_oversized_deflate_for_zero_byte_entry_is_red(self):
++        # Claiming file_size=0 in the central directory while the deflate stream expands to more bytes must fail bounded, not decompress unbounded.
++        d = bytearray(backslash_zip([('a/b.txt', b'ABCDEFGH' * 4)], zipfile.ZIP_DEFLATED))
++        with zipfile.ZipFile(io.BytesIO(bytes(d))) as z:
++            cd = z.start_dir
++        struct.pack_into('<I', d, cd + 24, 0)
++        struct.pack_into('<I', d, cd + 16, zlib.crc32(b''))
++        with zipfile.ZipFile(io.BytesIO(bytes(d))) as z, self.assertRaises(SystemExit):
++            ss.zip_member(z, 'a/b.txt', False)
++
++
++class BadCrc(unittest.TestCase):
++    """Crysis Remastered's terraintexture.pak: .raw tiles whose CRC is wrong in the game as sold"""
++    def split(self, name, data):
++        with tempfile.TemporaryDirectory() as root:
++            p = Path(root) / 'terraintexture.pak'
++            d = bytearray(backslash_zip([(name, data)]))
++            with zipfile.ZipFile(io.BytesIO(bytes(d))) as z: cd = z.start_dir
++            struct.pack_into('<I', d, cd + 16, zlib.crc32(data) ^ 1)
++            p.write_bytes(d); out = []
++            ss.zip_shaders(str(p), 'terraintexture.pak', [name], out)
++            return out
++
++    def test_a_raw_tile_is_left_out(self): self.assertEqual(self.split('tile5_6.raw', bytes(range(256)) * 8), [])
++
++    def test_shader_data_or_another_file_still_stops(self):
++        for name, data in (('tile5_6.raw', b'x' * 64 + ss.CTL_MAGIC), ('a.fxcb', b'x' * 64)):
++            with self.subTest(name=name), self.assertRaises(zipfile.BadZipFile): self.split(name, data)
++
++
++class Cpck(unittest.TestCase):
++    def test_records_are_read(self):
++        r1, code1, ctl1 = record()
++        r2, code2, ctl2 = record(ncode=0x200)
++        for packed in (True, False):
++            with self.subTest(packed=packed), patch.object(ss, 'glslc_stage', return_value='ps'), patch.object(ss, 'check', return_value=None):
++                out = ss.cpck_shaders(cpck([(0x0a706f21, r1), (0x960e41c0, r2)], packed), 'x.fxcb')
++                self.assertEqual([(k, st, bytes(c), bytes(co)) for k, st, c, co in out],
++                                 [('x.fxcb#CPCK0a706f21', 'ps', ctl1, code1), ('x.fxcb#CPCK960e41c0', 'ps', ctl2, code2)])
++
++    def test_scan_blob_reads_cpck(self):
++        r, _, _ = record()
++        out = []
++        with patch.object(ss, 'glslc_stage', return_value='vs'), patch.object(ss, 'check', return_value=None):
++            ss.scan_blob(cpck([(1, r)]), 'y.fxcb', out)
++        self.assertEqual([k for k, *_ in out], ['y.fxcb#CPCK00000001'])
++
++    def test_pak_and_loose_cpck_end_to_end_with_separable_pairs(self):
++        ps_ctl, ps_code = fz.PS
++        ps_code = bytearray(ps_code)
++        struct.pack_into('<I', ps_code, 0x48, 1)   # pixel input location 0
++        pixel = (ps_ctl, bytes(ps_code))
++        vs_cache = cpck([(0x11111111, stage_record(fz.VS))], packed=True)
++        ps_cache = cpck([(0x22222222, stage_record(pixel))], packed=False)
++        pak = backslash_zip([
++            ('shadercache/nx/cgvshaders/test.fxcb', vs_cache),
++            ('shadercache/nx/cgpshaders/test.fxcb', ps_cache),
++            ('shadercache/nx/lookupdata.bin', b'CPCK' + struct.pack('<I', 10) + b'0.1 0.1 ' * 4),
++        ])
++        with tempfile.TemporaryDirectory() as root:
++            pak_path = Path(root) / 'shaders.pak'
++            pak_path.write_bytes(pak)
++            jobs, consumed = ss.zip_jobs([(str(pak_path), 'engine/shaders.pak')], parts=1)
++            self.assertEqual(consumed, {str(pak_path)})
++            found = []
++            for path, label, (_, names) in jobs:
++                ss.zip_shaders(path, label, names, found)
++            loose_path = Path(root) / 'loose.fxcb'
++            loose_path.write_bytes(vs_cache)
++            _, loose_keys, _, _ = ss.scan_file_in((str(loose_path), 'loose.fxcb'))
++        self.assertEqual([st for _, st, _, _ in found], ['vs', 'ps'])
++        vs_key, ps_key = ss.skey(*fz.VS), ss.skey(*pixel)
++        self.assertEqual(set(loose_keys), {vs_key})
++        self.assertEqual(ss.separable_pairs(ss.uniq_keys(found)), ({(vs_key, ps_key)}, [ps_key]))
++
++    def test_other_cpck_files_have_no_shaders(self):
++        # the caches' lookupdata.bin also starts with 'CPCK' and version 10, with no directory at its end
++        self.assertEqual(ss.cpck_shaders(b'CPCK', 'short.bin'), [])
++        self.assertEqual(ss.cpck_shaders(b'CPCK' + struct.pack('<I', 10) + b'0.1 0.1 ' * 8, 'lookupdata.bin'), [])
++        self.assertEqual(ss.cpck_shaders(b'CPCK' + struct.pack('<3I', 11, 0, 16), 'v11'), [])
++
++    def test_invalid_entry_bounds_are_red(self):
++        d = bytearray(cpck([(1, record()[0])]))
++        struct.pack_into('<I', d, len(d) - 4, len(d))   # offset past the directory
++        with self.assertRaises(SystemExit): ss.cpck_shaders(bytes(d), 'bad.fxcb')
++
++        d = bytearray(cpck([(1, record()[0])]))
++        struct.pack_into('<I', d, len(d) - 4, 8)   # offset overlapping the CPCK header
++        with self.assertRaises(SystemExit): ss.cpck_shaders(bytes(d), 'hdr.fxcb')
++
++        # compressed entry shorter than its 4-byte decoded length
++        short_packed = b'CPCK' + struct.pack('<3I', 10, 1, 18) + b'\x00\x00' + struct.pack('<3I', 1, 2 | (0x80 << 24), 16)
++        with self.assertRaises(SystemExit): ss.cpck_shaders(short_packed, 'short_packed.fxcb')
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/docs/reference/shaders.md b/docs/reference/shaders.md
+index 2dc580bd..2cf2f6ed 100644
+--- a/docs/reference/shaders.md
++++ b/docs/reference/shaders.md
+@@ -886,6 +886,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
+ - **Cause:** 2 agl post-effect compute shaders still produce such SPIR-V. Before the compute start-offset fix ([Exact program start for the decoder](#exact-program-start-for-the-decoder)) it was 7: misdecoded code produced the bad SPIR-V.
+ - **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md).
+ 
++### CryEngine's CPCK shader caches in backslash-named `.pak` archives
++
++- **Symptom:** the split reports `[RED] N file(s) could not be read` with `BadZipFile: File name in directory 'config/CVarGroups/sys_spec_Full.cfg' and header b'config\\CVarGroups\\sys_spec_Full.cfg' differ`, for nearly every `.pak` in RomFS, and finds a few dozen shaders (`main`'s): Crysis 2 Remastered, 22.
++- **Cause:** CryEngine's `.pak` files are zip archives whose central directory names members with slashes and whose local headers spell the same names with backslashes; `zipfile` refuses the mismatch for every member it reads. The shaders are in the shader cache files (`shadercache/nx/cgpshaders/*.fxcb`, `cgvshaders/*.fxcb`, in `engine/shadercache*.pak`, `shadersbin.pak` and each level's `levelshadercache.pak`): `CPCK`, u32 version 10, u32 entry count, u32 directory offset, the entries, then the directory at the file's end (12 bytes an entry: u32 name hash, u32 size in the low 24 bits with 0x80 in the top byte for a compressed entry, u32 offset). A compressed entry is a u32 decoded size and CryEngine's LZSS (Okumura's: a flag byte per 8 items, a set bit a literal, else a 12-bit ring position and a 4-bit length + 3, in a 4 KB ring written from 4078 on and filled with spaces, 0x20, at the start: a record's first references reach ring bytes nothing wrote yet, and a decoder that starts from zeros gives 0x00 there, a shader with another key that the game's own copy never matches — control +0x0c and +0x70c on most vertex shaders, one byte of the code on Crysis 3 Remastered's colour chart shader, whose skipped draw left the colour grading table all zero and the 3D picture black under an intact HUD). Each entry is one shader as a bare GLSLC record, in no BNSH: a 0x6c-byte lead-in, the code area (magic 0x12345678), then the control section (0x98761234), the code area as long as the control section's +0x704. The caches' `lookupdata.bin` also starts with `CPCK` and version 10 but has no such directory.
++- **Fix:** `zip_member` reads a member whose local header names it with backslashes where the directory has slashes (`local_zip_member`: the names compared with the separators made equal, stored or Deflate, the size and the CRC checked), and `scan_blob` reads a `CPCK` file whose directory ends the file (`cpck_shaders`, `cry_lzss`; another `CPCK` file gives no shaders), each entry's control section and the code area before it checked as any GLSLC stage. Loose `CPCK` files also enter `scan_blob` before the generic prefilter. The engine pairs vertex and pixel shaders per draw, so the entries are single-stage programs (`SINGLE_STAGE`, [Pixel shader inputs the vertex shader does not write](#pixel-shader-inputs-the-vertex-shader-does-not-write)): without the cover, Crysis 2 Remastered's HDR final-scene and stars pipelines did not link. `dm/tools/tests/test_split_cpck.py` covers the archive names, the ring's fill and the records with synthetic bytes. A `.raw` member whose CRC is wrong although its stream reaches its end, and which holds no NVN magic, is left out with a note (`zip_bad_crc_member`): eight terrain tiles of Crysis Remastered 1.8.0. Crysis 2 Remastered 1.3.0: 22 → 9,016 shaders, no file unreadable; Crysis 3 Remastered 1.3.0: 3,149, every one translated, and no shader missing from boot through its tutorial level.
++- **Found on:** Crysis 2 Remastered (1.3.0) and Crysis 3 Remastered (0100CD3010AE2000, provisional profile), Saber's Switch ports, SDK 10.8. [Crysis Remastered](../../dm/games/0100E66010ADE000/README.md) (1.8.0) uses the same archives and caches.
++
+ ### Pixel shader inputs the vertex shader does not write
+ 
+ - **Symptom:** `Fragment input(s) user(locnN) mismatching vertex shader output type(s) or not written by vertex shader` and the draw is skipped; the host reports `[RED] failed to create render pipeline (vertex … fragment …)`. Offline packing fails with `pso_offline: metal-tt failed` for the same reason.

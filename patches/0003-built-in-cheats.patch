@@ -1,0 +1,219 @@
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+index de51e4ab..92b5594b 100644
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -135,6 +135,8 @@ typedef struct {
+     uint32_t unity_qs_idx, unity_qs_arr, unity_qs_size, unity_qs_vsync;   // [obj + arr] + (int32)[obj + idx] * size + vsync; 0 = none
+     uint64_t fps_state_off;    // frame step state page (patch_nso.py FRAME_STEP: Tears of the Kingdom 1.4.3 and Breath of the Wild 1.9.0 main); 0 = none
+     uint64_t switch_state_off; // a switch page in its place for a main without a frame step (SWITCH_STATE_OFF: game switches and the interval floor only); 0 = none
++    uint64_t cheat_sw_off;     // the built-in cheats' words on that page (CHEAT_SW_OFF / CHEAT_SW_N, patch_nso.py ctx.cheat_switches; hle_cheats.c), an image offset; 0 = none
++    uint32_t cheat_sw_n;
+     uint32_t interval_floor;   // the interval floor's word in that page (INTERVAL_FLOOR, patch_nso.py "Interval floor"; hle_nvn.c interval_floor_tick); 0 = none
+     uint32_t step_max;         // the largest step the frame step stubs give the game (the fixups table's STEP_MAX, patch_nso.py ctx.step_max); 0 = FSTEP_MAX (upstream 1e3fd031)
+     int fstep_t120;            // the frame step stub takes its step in ticks of 1/120 s (the FRAME_STEP_120 capability: state +0x38 120, and 40 fps; upstream 5fc927d5e)
+diff --git a/dm/host/hle_cheats.c b/dm/host/hle_cheats.c
+index fc674210..14a55e65 100644
+--- a/dm/host/hle_cheats.c
++++ b/dm/host/hle_cheats.c
+@@ -643,6 +643,21 @@ static int changed_hit(uint64_t off, uint64_t len) {
+ //     signed code, which can never be made writable
+ // Data is written through the alias too when there is one, else directly (those pages are read + write). The checks
+ // run in a dry run too (main_write_check, before the description), so the preview says the write would stop the cheat
++// The game's built-in cheats (patch_nso.py ctx.cheat_switches: Hogwarts Legacy): u32 words on main's switch page that stubs in the signed code read, so a code cheat runs on an iPhone
++// too. A cheat file writes them by address. A write only notes the value; the pass's end stores the words (sw_commit), 0 in each one no running cheat wrote, so a cheat that is
++// turned off, or whose button is let go, puts the game's own instruction back without a restore entry
++static uint32_t g_sw_next[256], g_sw_cur[256];
++static int sw_index(uint64_t addr, uint64_t len) {   // the word a write names, -1: not one of them
++    uint64_t off = addr - ((uint64_t)(uintptr_t)g_main_mod->base + g_main_mod->cheat_sw_off);
++    return g_main_mod->cheat_sw_n && off < 4ull * g_main_mod->cheat_sw_n && off % 4 == 0 && len == 4 ? (int)(off / 4) : -1;
++}
++static void sw_commit(void) {   // under g_lock
++    if (!g_main_mod || !g_main_mod->cheat_sw_n) return;
++    _Atomic uint32_t *w = (_Atomic uint32_t *)(void *)(g_main_mod->base + g_main_mod->cheat_sw_off);
++    for (uint32_t i = 0; i < g_main_mod->cheat_sw_n && i < 256; i++)
++        if (g_sw_next[i] != g_sw_cur[i]) { atomic_store_explicit(&w[i], g_sw_next[i], memory_order_release); g_sw_cur[i] = g_sw_next[i]; }
++    memset(g_sw_next, 0, sizeof g_sw_next);
++}
+ static uint64_t main_rx_end(void) { static long pg; if (!pg) pg = getpagesize(); return (g_main_mod->text_end + pg - 1) & ~(uint64_t)(pg - 1); }
+ static int main_write_check(cheat_t *c, uint64_t addr, uint64_t len) {
+     module_t *m = g_main_mod; uint64_t off = addr - (uint64_t)(uintptr_t)m->base;
+@@ -711,7 +726,11 @@ static void value_text(const cheat_t *c, unsigned width, uint64_t v, char *out,
+ // logged as the cheat VM computes it (region base + rel + offset register), which is what the player reads in the cheat
+ // file's own terms. In a dry run the write is described (where, the value there now, the new value) instead
+ static void cheat_write(cheat_t *c, uint64_t addr, uint64_t len, uint64_t val) {
+-    where_t w;
++    where_t w; int sw = sw_index(addr, len);
++    if (sw >= 0) {
++        if (g_dry) { dry_line("built-in switch %d: %u -> %u", sw, g_sw_cur[sw], (uint32_t)val); g_dry_writes++; } else g_sw_next[sw] = (uint32_t)val;
++        return;
++    }
+     if (where_get(addr, len, &w)) { cheat_fail(c, "write", addr, "not mapped"); return; }
+     if (w.kind == WH_MODULE) {   // another module: only what the loader mapped writable (loader.c map_image). Refused: the
+                                  // code and read-only data before data_off (read + execute), the key page (read-only), and the
+@@ -1092,9 +1111,9 @@ static void note_settle(cheat_t *c) {
+ // operation or another pass runs is simply skipped (the next frame / tick applies again). The master switch stops
+ // everything; safe mode holds the masters back too; a "set" cheat turns itself off after its pass
+ static void cheats_pass(void) {
+-    if (!atomic_load(&g_active) || !atomic_load(&g_master)) return;
++    if (!atomic_load(&g_active)) return;
+     if (pthread_mutex_trylock(&g_lock)) return;
+-    if (!atomic_load(&g_master)) { pthread_mutex_unlock(&g_lock); return; }   // switched off while this pass waited for the lock
++    if (!atomic_load(&g_master)) { sw_commit(); pthread_mutex_unlock(&g_lock); return; }   // switched off while this pass waited for the lock
+     int fired = 0, ran = 0;
+     g_held = dm_cheats_keys();
+     memset(g_reg, 0, sizeof g_reg); memset(g_saved, 0, sizeof g_saved);   // the reference's once-per-pass ResetState (the loop tops: per cheat, in vm_run)
+@@ -1106,6 +1125,7 @@ static void cheats_pass(void) {
+         note_settle(c);
+         if ((c->once || c->restore_once) && half) { c->on = 0; c->restore_once = 0; fired = 1; }
+     }
++    sw_commit();
+     if (ran) g_keyold = g_held;
+     if (fired) states_save();   // the file writes themselves leave on the files queue: the presenting thread never waits for the disk
+     pthread_mutex_unlock(&g_lock);
+@@ -1862,6 +1882,7 @@ static void load_all(void) {
+     g_junk = g_junk_line = g_glued = 0; g_carried[0] = 0; g_version[0] = 0; g_meta_src[0] = 0;
+     memset(g_static, 0, sizeof g_static);   // the reference clears its static registers when it loads cheats
+     atomic_store(&g_active, 0);
++    sw_commit();   // no cheat of the old list keeps a built-in switch on
+     profile_version();
+     sources_scan();
+     char dirs[3][1024]; int nd = scan_dirs(dirs);
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index c4a5a281..72ba6b2b 100644
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -525,6 +525,8 @@ static void read_layout(module_t *m, const char *dir) {
+         else if (!strcmp(key, "DATA_OFF")) m->data_off = v;
+         else if (!strcmp(key, "FPS_STATE_OFF")) m->fps_state_off = v;
+         else if (!strcmp(key, "SWITCH_STATE_OFF")) m->switch_state_off = v;   // a switch page: game switches and the interval floor of a main without a frame step (patch_nso.py SW_WANT)
++        else if (!strcmp(key, "CHEAT_SW_OFF")) m->cheat_sw_off = v;   // the built-in cheats' words on that page (patch_nso.py ctx.cheat_switches)
++        else if (!strcmp(key, "CHEAT_SW_N")) m->cheat_sw_n = (uint32_t)v;
+         else if (!strcmp(key, "INTERVAL_FLOOR")) m->interval_floor = (uint32_t)v;   // the interval floor's word in the state or switch page (patch_nso.py "Interval floor"; hle_nvn.c)
+         else if (!strcmp(key, "RENDER_SCALE")) m->render_scale_max = (uint32_t)v;
+         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
+@@ -806,6 +808,8 @@ static void install_switch_page(module_t *m) {
+     for (int k = 0; k < m->n_state_env; k++)
+         if (m->state_env[k].off > m->size - m->switch_state_off || m->size - m->switch_state_off - m->state_env[k].off < 4)
+             die("%s: game switch %s past the switch page", m->name, m->state_env[k].name);
++    if (m->cheat_sw_n && (m->cheat_sw_off < m->switch_state_off || (m->cheat_sw_off & 3) || m->cheat_sw_n > 256 || !mod_span_ok(m, m->cheat_sw_off, 4ull * m->cheat_sw_n)))
++        die("%s: built-in cheat switches outside the switch page", m->name);
+     uint8_t *p = m->base + m->switch_state_off;
+     if (!strcmp(m->name, "main")) {
+         g_env_page = p; g_fps_mod = m->name; g_env_mod = m; g_env_warned = 0;
+@@ -961,6 +965,15 @@ static unsigned relr_apply(module_t *m, uint64_t relr, uint64_t relrsz, uint64_t
+     return n;
+ }
+ 
++// Names a module binds to its own definition even when an earlier module exports the same one: libopus's internals, which the SDK leaves without its nncodecLibopus_ prefix. A game whose main
++// carries another libopus exports them too, with other layouts or number formats. Bound in load order, sdk's software decoder, which stands in for the console's hardware one (hle_codec.c),
++// read main's. EA SPORTS FC 24 (a newer libopus, silk_NLSF_CB_WB 0x48 bytes against 0x40): every voice in Opus's SILK and hybrid modes mirrored in frequency, a loud hiss, reproduced bit for
++// bit by running sdk's decoder with main's tables. Hogwarts Legacy (Unreal's floating-point libopus, eMeans 25 floats against 25 bytes): dialogue quiet and muffled. The console binds them
++// the same way but never runs that code: hwopus decodes there
++static int keeps_own_def(const char *name) {
++    return !strncmp(name, "silk_", 5) || !strcmp(name, "eMeans") || !strcmp(name, "tf_select_table") || !strcmp(name, "_celt_autocorr") || !strcmp(name, "_celt_lpc");
++}
++
+ // The address a symbol relocation of module m binds to, as Horizon's rtld would with the modules loaded now (forced take-over, then the loaded modules in load order, then HLE / stub).
+ // *other: the module's own definition was taken over by an earlier module's; *weak0: an undefined weak symbol nothing defines, bound to 0
+ static uint64_t bind_sym(module_t *m, const Elf64_Sym *s, int *other, int *weak0) {
+@@ -971,7 +984,7 @@ static uint64_t bind_sym(module_t *m, const Elf64_Sym *s, int *other, int *weak0
+     // so blocks from main's new were freed by sdk's libc++ string code into the SDK heap, and CentralHeap::Free reported NotNMallocPtr
+     if (!v && s->st_shndx) {
+         uint64_t self = (uint64_t)m->base + s->st_value;
+-        v = ELF64_ST_BIND(s->st_info) == STB_LOCAL || ELF64_ST_VISIBILITY(s->st_other) != STV_DEFAULT ? self : resolve_sym(m, m->strtab + s->st_name);
++        v = ELF64_ST_BIND(s->st_info) == STB_LOCAL || ELF64_ST_VISIBILITY(s->st_other) != STV_DEFAULT || keeps_own_def(m->strtab + s->st_name) ? self : resolve_sym(m, m->strtab + s->st_name);
+         if (!v) v = self;
+         *other = v != self;
+     }
+@@ -1519,6 +1532,11 @@ static void undo_alias_cuts(module_t *m) {
+         LOG("%s: %d cuts for a small alias region kept (DM_KEEP_ALIAS_CUTS=%s)", m->name, m->n_alias_cut, keep);
+         return;
+     }
++#if defined(DM_GAME_MEM_39BIT) && DM_GAME_MEM_39BIT
++    // the alias region is made smaller when the guest block is reserved (hle_svc.c reserve_below_2_39), after this
++    LOG("%s: %d cuts for a small alias region kept (mem_39bit keeps the guest block below 2^39)", m->name, m->n_alias_cut);
++    return;
++#endif
+     size_t a = dm_alias_size();
+     if (a < DM_SWITCH_ALIAS) {
+         LOG("%s: %d cuts for a small alias region kept (alias region %#zx, needs %#llx to restore)", m->name, m->n_alias_cut, a, (unsigned long long)DM_SWITCH_ALIAS);
+diff --git a/dm/host/tests/t_cheats.c b/dm/host/tests/t_cheats.c
+index 50a5f7ae..5b3670ae 100644
+--- a/dm/host/tests/t_cheats.c
++++ b/dm/host/tests/t_cheats.c
+@@ -687,6 +687,20 @@ int main(void) {
+     load_all();
+     CHECK(strstr(dm_cheats_report(), "1 cheats over 0x100 words") != NULL, "the report names a cheat over Atmosphère's 0x100 words");
+ 
++    // ---- built-in cheats (patch_nso.py ctx.cheat_switches): words past the key page that only these writes reach, cleared by the pass after a cheat stops writing them ----
++    { module_t keep = *m; m->key_page_off = 0x8000; m->cheat_sw_off = 0xC100; m->cheat_sw_n = 3; held = 0;
++      fresh("builtin", "[A]\n04000000 0000C100 00000001\n[B (hold)]\n80000002\n04000000 0000C104 00000001\n20000000\n[Past]\n04000000 0000C10C 00000001\n"); load_all();
++      uint8_t *alias = g_alias; g_alias = NULL;   // as on the iPhone: no writable copy of the code
++      on_and_pass(at("A", 0)); CHECK(rd32(0xC100) == 1 && !rd32(0xC104) && !g_cheat[at("A", 0)].dead, "a built-in cheat's word is set without a writable alias");
++      on_and_pass(at("B (hold)", 0)); CHECK(rd32(0xC100) == 1 && !rd32(0xC104), "a built-in cheat on a button waits for it");
++      held = 2; cheats_pass(); CHECK(rd32(0xC104) == 1, "and runs while it is held"); held = 0; cheats_pass(); CHECK(!rd32(0xC104) && rd32(0xC100) == 1, "letting go clears its word only");
++      char line[256]; dm_cheat_preview(at("A", 0), line, sizeof line); CHECK(strstr(line, "built-in switch 0") && rd32(0xC100) == 1, "the dry run names the switch and changes nothing");
++      dm_cheats_master_set(0); cheats_pass(); CHECK(!rd32(0xC100), "the master switch clears them all"); dm_cheats_master_set(1); cheats_pass(); CHECK(rd32(0xC100) == 1, "and brings them back");
++      dm_cheat_toggle(at("A", 0)); cheats_pass(); CHECK(!rd32(0xC100), "turning a built-in cheat off clears its word: the game's own instruction runs again");
++      on_and_pass(at("Past", 0)); CHECK(!rd32(0xC10C) && g_cheat[at("Past", 0)].dead, "a word past the declared ones stays refused");
++      on_and_pass(at("A", 0)); rm("1111111111111111.txt"); load_all(); CHECK(!rd32(0xC100), "a reload without the file clears them"); g_alias = alias; *m = keep;
++      fresh("afterbuiltin", "[Idle]\n20000000\n"); load_all(); }   // the idle thread below needs a file with a cheat in it
++
+     // ---- last, since the idle thread's passes would mix with the test's own: a pause (no present for more than 250 ms) still gets its passes at ~60 Hz ----
+     for (int k = 0; k < 300000; k++) (void)now_ns();   // the test's clock 300 ms on, with no present
+     { unsigned k0 = atomic_load(&key_reads); real_sleep_ms(600); unsigned n = atomic_load(&key_reads) - k0;
+diff --git a/dm/tools/patch_nso.py b/dm/tools/patch_nso.py
+index 6f9b9fe8..351fa655 100644
+--- a/dm/tools/patch_nso.py
++++ b/dm/tools/patch_nso.py
+@@ -2577,6 +2577,13 @@ STEP_MAX = 0   # n = the stubs give the game steps of at most n vsyncs (ctx.step
+ RENDER_SCALE = 0   # n = the build has a render-scale stub (state +0x10) that takes scales up to n: the fixups table says so (RENDER_SCALE n), the loader holds DM_RENDER_SCALE to it and the launcher offers the setting up to it (dm/games/settings.tsv)
+ LIVE_SCALE = 0   # 1 = its render-scale stubs also read the host's live factor at state +0x14 (ctx.live_scale): the fixups table says so (LIVE_SCALE 1), and the host sets the heat ladder's resolution rungs and the GPU clock rescue there (hle_nvn.c scale_set)
+ FS_CAPABILITIES = set()   # capabilities the frame step stubs declare (ctx.capabilities)
++CHEAT_SW = None   # (offset on the switch page, count): the words of the game's built-in cheats (ctx.cheat_switches), which the host's cheat engine alone writes (hle_cheats.c)
++def cheat_switches(off, n, page):   # page: the switch page the game's cheat file writes to
++    global CHEAT_SW
++    assert page == (FS_STATE_OFF or SW_STATE_OFF), f'cheat switches: the cheat file writes to a page at {page:#x}, the page is at {FS_STATE_OFF or SW_STATE_OFF:#x}'
++    assert (FS_STATE_OFF or SW_STATE_OFF) and CHEAT_SW is None and off % 4 == 0 and off >= 0x100 and 0 < n <= 256 and off + 4 * n <= 0xff0, f'cheat switches: {n} words at state +{off:#x}'
++    assert not any(off <= o < off + 4 * n for o, *_ in FS_ENV.values()), 'cheat switches overlap a game switch'
++    CHEAT_SW = off, n
+ FS_ENV = {}   # name -> (state offset, default, lo, hi): the profile switches the frame step stubs read (ctx.env; loader.c state_env)
+ SW_STATE_OFF = 0   # the switch page (SW_WANT above), when the main has no frame step state page
+ INTERVAL_FLOOR_WORD = 0xf8   # the interval floor's u32 in the state page, written by the host (hle_nvn.c interval_floor_tick)
+@@ -2707,7 +2714,7 @@ if BUILD_ID in STUBS:
+     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                put=lambda off, words, why: stub_put(off, words, why, 'stub'),
+                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+-                               state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
++                               state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, cheat_switches=cheat_switches, area=use_area,
+                                base=0, others={}, found=None, fps_ready=False,
+                                unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
+@@ -2723,7 +2730,7 @@ elif STUB_MATCHES:
+         st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                    put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                                    address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+-                                   state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
++                                   state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, cheat_switches=cheat_switches, area=use_area,
+                                    base=base, others=others, found=found, fps_ready=False,
+                                    unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                    render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
+@@ -2738,7 +2745,7 @@ for rule, base, others, found in SHARED_STUB_MATCHES:
+     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+-                               state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, area=use_area,
++                               state=FS_STATE_OFF or SW_STATE_OFF, env=fs_env, cheat_switches=cheat_switches, area=use_area,
+                                base=base, others=others, found=found, fps_ready=False,
+                                unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
+@@ -3304,7 +3311,8 @@ with open(P('fixups.tsv'), 'w') as f:
+     if TWO: f.write(f'# BACK_OFF\t{BACK_OFF:#x}\n# BACK_LEN\t{BACK_LEN:#x}\n')   # the back patch area (TWO): its offset in the image, and its length, the last bytes of the file
+     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
+     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
+-    elif SW_STATE_OFF and (FS_ENV or INTERVAL_FLOOR): f.write(f'# SWITCH_STATE_OFF\t{SW_STATE_OFF:#x}\n')   # the switch page of a main without a frame step: game switches and the interval floor only
++    elif SW_STATE_OFF and (FS_ENV or INTERVAL_FLOOR or CHEAT_SW): f.write(f'# SWITCH_STATE_OFF\t{SW_STATE_OFF:#x}\n')   # the switch page of a main without a frame step: game switches and the interval floor only
++    if CHEAT_SW: f.write(f'# CHEAT_SW_OFF\t{(FS_STATE_OFF or SW_STATE_OFF) + CHEAT_SW[0]:#x}\n# CHEAT_SW_N\t{CHEAT_SW[1]:#x}\n')   # the built-in cheats' words, in the image
+     if INTERVAL_FLOOR: f.write(f'# INTERVAL_FLOOR\t{INTERVAL_FLOOR_WORD:#x}\n')   # the host writes the floor there (hle_nvn.c interval_floor_tick)
+     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
+     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)

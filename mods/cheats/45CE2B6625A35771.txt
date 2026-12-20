@@ -1,0 +1,77 @@
+[--SectionStart:Nanosuit and Health--]
+
+[Infinite Health]
+04000000 03E00100 00000001
+
+[Infinite Suit Energy]
+04000000 03E00104 00000001
+
+[No Fall Damage]
+04000000 03E00124 00000001
+
+[Melee Damage x10]
+04000000 03E00120 00000001
+
+[Infinite Night Vision]
+04000000 03E00110 00000001
+
+[--SectionEnd:Nanosuit and Health--]
+
+[--SectionStart:Weapons--]
+
+[Infinite Ammo, No Reload - on]
+580F0000 03508F70
+780F0000 000001C8
+640F0000 00000000 00000001
+
+[Infinite Ammo, No Reload - off]
+580F0000 03508F70
+780F0000 000001C8
+640F0000 00000000 00000000
+
+[999 Rounds in the Weapon]
+04000000 03E00108 00000001
+
+[Grenades and Spare Ammo Stay at 10]
+04000000 03E0010C 00000001
+
+[Carry Any Number of Weapons - on]
+580F0000 03508F70
+780F0000 00000324
+640F0000 00000000 00000001
+
+[Carry Any Number of Weapons - off]
+580F0000 03508F70
+780F0000 00000324
+640F0000 00000000 00000000
+
+[--SectionEnd:Weapons--]
+
+[--SectionStart:Movement--]
+
+[Double Speed]
+04000000 03E00118 00000001
+
+[Super Jump]
+04000000 03E0011C 00000001
+
+[Moon Jump (hold B)]
+80000002
+04000000 03E00114 00000001
+20000000
+
+[--SectionEnd:Movement--]
+
+[--SectionStart:Progress--]
+
+[Unlock All Missions - on]
+580F0000 03508F70
+780F0000 00000320
+640F0000 00000000 00000001
+
+[Unlock All Missions - off]
+580F0000 03508F70
+780F0000 00000320
+640F0000 00000000 00000000
+
+[--SectionEnd:Progress--]

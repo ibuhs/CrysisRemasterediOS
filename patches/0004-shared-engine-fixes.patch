@@ -1,0 +1,315 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 97b30146..f0f7cd88 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -13832,7 +13832,9 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
+     if (!no_cpu && !uncached && (!flush_fill || !nvn_flushed(t->mem, t->L.size))) return 0;
+     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread() || !tex_mem_any(t)) return 0;   // the upload batch belongs to the submit thread
+     static int stale_keep = -1; if (stale_keep < 0) { const char *e = getenv("DM_NVN_STALE_FLOAT"); stale_keep = e && atoi(e) == 1; }
+-    if (no_cpu && !stale_keep && storage_has_nonfinite(t, mt)) {
++    // A COMPRESSIBLE one in a pool the CPU writes uncached as well: Unreal's transient targets there take memory the CPU or other targets used before. On the console the GPU's own earlier writes lie in
++    // it, on the host only what the CPU left (Hogwarts Legacy: 80x45 RGBA16F bloom and depth-of-field targets, up to 40,645 of 40,960 bytes of it, drawn only as far as a lowered dynamic resolution reaches)
++    if ((no_cpu || (uncached && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE))) && !stale_keep && storage_has_nonfinite(t, mt)) {
+         static uint64_t ns;
+         if (ns++ < 8 || !(ns & (ns - 1))) MLOG("initial content: ser=%llu %ux%ux%u format %#x: its storage holds non-finite float texels; starts from zeros (%llu so far; DM_NVN_STALE_FLOAT=1 keeps it)",
+                                                (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)ns);
+@@ -29288,6 +29290,36 @@ static void glog_tick(void) {
+ static id<MTLBuffer> dummy_buf(void) { static id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:64 << 10 options:MTLResourceStorageModeShared]; res_add(b); } return b; }
+ static uint64_t dummy_buf_gpu(void) { static uint64_t gpu; if (!gpu) gpu = dummy_buf().gpuAddress; return gpu; }
+ // The texture of an image slot (a view of the shader's class and type when the texture's differ, img_fit), else the write sink. Caller holds g_rmu
++// A float buffer texture a dispatch writes for the first time starts from zeros (profile key fresh_buffer_zero, DM_NVN_FRESH_BUFFER_ZERO=1 / 0). Unreal's Niagara allocates a particle buffer without
++// clearing it, and its simulation shader leaves the attributes it does not know unwritten, while the sprite shader still reads its colour from them. On the console the GPU's own earlier writes lie in
++// that memory; on the host those went to Metal textures, and the CPU's old bytes are left: Hogwarts Legacy drew a sprite with a colour of 6e33 over the whole view, every second frame (the two buffers of
++// an emitter take turns), and bloom turned the picture white. Only buffers of whole groups of 64 elements (Niagara's padding), once per texture object, filled on the GPU in order before the dispatch
++#ifndef DM_GAME_FRESH_BUFFER_ZERO
++#define DM_GAME_FRESH_BUFFER_ZERO 0
++#endif
++static uint64_t g_fresh_fills;
++uint64_t mtl_fresh_buffer_fills(void) { return g_fresh_fills; }
++static void fresh_buffers_zero(NvShader *sh) {
++    static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_FRESH_BUFFER_ZERO"); on = e && *e ? atoi(e) != 0 : DM_GAME_FRESH_BUFFER_ZERO; }
++    if (!on || !sh) return;
++    static uint64_t *seen; static int nseen;   // by texture ID: the serial whose first write was handled
++    for (int i = 0; i < sh->rf.nb; i++) {
++        const nvn_rbind *b = &sh->rf.b[i]; if (b->kind != NVN_RB_IMG || b->reg >= 32 || !b->rw || b->atom) continue;
++        int tid = (int)(S.img[5][b->reg] & 0xfffff); uint64_t mem = 0, n = 0, ser = 0;
++        rmu_lock();
++        if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) { const tex_t *t = &g_treg[tid].t;
++            if (t->d.target == NVN_TEXTURE_TARGET_BUFFER && t->d.format == NVN_FORMAT_R32F && t->mem && t->d.width && !(t->d.width & 63)) { mem = (uint64_t)t->mem; n = (uint64_t)t->d.width * 4; ser = t->serial; } }
++        os_unfair_lock_unlock(&g_rmu);
++        if (!n) continue;
++        if (tid >= nseen) { int m = tid + 1024; seen = realloc_or_die(seen, m * sizeof *seen, "the buffer textures' first writes"); memset(seen + nseen, 0, (m - nseen) * sizeof *seen); nseen = m; }
++        if (seen[tid] == ser) continue;
++        seen[tid] = ser;
++        void *mb; uint64_t mo; if (!mtl_addr(mem, n, &mb, &mo)) continue;
++        mtl_sub_fill(mem, n, 0);
++        if (!g_fresh_fills++ || !(g_fresh_fills & (g_fresh_fills - 1))) MLOG("float buffer texture ser=%llu (%llu elements) starts from zeros before its first write, by %s (%llu so far; DM_NVN_FRESH_BUFFER_ZERO=0 keeps the memory's old content)",
++            (unsigned long long)ser, (unsigned long long)(n / 4), sh->key, (unsigned long long)g_fresh_fills);
++    }
++}
+ static id<MTLTexture> img_binding(int tid, const nvn_rbind *b, uint64_t *rid, int *real) {
+     void *tv = NULL; unsigned tt = 0, tpf = 0;
+     *rid = tid ? tex_fast_rid_tp(tid, &tv, &tt, &tpf) : 0;
+@@ -36274,6 +36306,7 @@ static int pcm_aspect_ok(id<MTLTexture> c, NSUInteger level) {   // the pass's c
+              (unsigned long long)g_pcm_aspect_ok, (unsigned long long)g_pcm_no[17] + !ok);
+     return ok;
+ }
++static long pcm_vp_edge(float v) { return (long)ceilf(v - 0.5f); }   // the first pixel whose centre is at or past a viewport edge
+ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+     if (g_imfit_npend) img_fit_upgrade();   // flush pending image-fit upgrades inline (as rp_begin_ex_ does)
+@@ -36419,6 +36452,10 @@ static int pcm_run(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+       d.vp[0] = (float)v.originX; d.vp[1] = (float)v.originY; d.vp[2] = (float)v.width; d.vp[3] = (float)v.height; d.dr[0] = (float)v.znear; d.dr[1] = (float)v.zfar; }
+     long x0 = 0, y0 = 0, x1 = (long)tw, y1 = (long)th;
+     if (R.has_sc) { x0 = MAX(x0, lround((double)R.sc.x * pcm_sx)); y0 = MAX(y0, lround((double)R.sc.y * pcm_sy)); x1 = MIN(x1, lround((double)((long)R.sc.x + R.sc.w) * pcm_sx)); y1 = MIN(y1, lround((double)((long)R.sc.y + R.sc.h) * pcm_sy)); }
++    // The rasterizer clips a primitive to its viewport; the kernel covers whatever its triangle does, so the viewport bounds the rectangle here (pixels whose centres lie in it). Hogwarts Legacy's
++    // dynamic resolution draws a 960x540 view into 1280x720 targets with the scissor at the full target: the kernels wrote past the view, and the bloom turned the picture white
++    x0 = MAX(x0, pcm_vp_edge(MIN(d.vp[0], d.vp[0] + d.vp[2]))); x1 = MIN(x1, pcm_vp_edge(MAX(d.vp[0], d.vp[0] + d.vp[2])));
++    y0 = MAX(y0, pcm_vp_edge(MIN(d.vp[1], d.vp[1] + d.vp[3]))); y1 = MIN(y1, pcm_vp_edge(MAX(d.vp[1], d.vp[1] + d.vp[3])));
+     if (x1 <= x0 || y1 <= y0) PCM_NO(10);
+     d.rect[0] = (uint32_t)x0; d.rect[1] = (uint32_t)y0; d.rect[2] = (uint32_t)x1; d.rect[3] = (uint32_t)y1; d.base[0] = (uint32_t)x0; d.base[1] = (uint32_t)y0;
+     d.cull = S.poly.cull == NVN_FACE_FRONT ? 1 : S.poly.cull == NVN_FACE_BACK ? 2 : 0;
+@@ -37767,6 +37804,7 @@ static void dispatch(const p_dispatch *dp) {
+     pfm(PFM_C_FLUSH);
+     rp_flush();   // A full clear with no draw after it waits for the next pass on its targets, but it comes before this dispatch, which may read or write them as images: land it first, as copy_t2t does
+     image_prepare(prog_get(S.cprog), 0x20);
++    fresh_buffers_zero(cs);
+     img_fit_prescan(cs);   // and the image slots it reads through a view of another class (img_fit)
+     if (ndve_engine_dispatch(cs, dp)) return;   // nn::ndve's movie network as the host's kernels (DM_NDVE_ENGINE=1): it sees each prepared dispatch, even one whose pipeline is unavailable
+     if (fg_on() && !dp->ind && ((DM_GAME_UPSCALER_N > 0 && up_mfx_named(cs)) || up_mfx_wanted(cs))) fg_capture_ndsr(cs);   // frame generation's depth at the game's upscaler (NDSR), before it runs either way
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 4c14ea5b..4bec2228 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -400,6 +400,13 @@ t_edge_cold: t_edge_cold.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_edge_cold.m $(MTL_T_SRC) $(FW)
+ t_pf_steps: t_pf_steps.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_pf_steps.m $(MTL_T_SRC) $(FW)
++# A float buffer texture starts from zeros before the first dispatch that writes it (fresh_buffers_zero), and keeps its old content with the switch off
++t_fresh_buffer: t_fresh_buffer.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_fresh_buffer.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_fresh_buffer
++check_t_fresh_buffer: t_fresh_buffer
++	MTL_DEBUG_LAYER=1 ./t_fresh_buffer
++	MTL_DEBUG_LAYER=1 ./t_fresh_buffer off
+ t_buffer_image_bias: t_buffer_image_bias.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_buffer_image_bias.m $(MTL_T_SRC) $(FW)
+ check_t_buffer_image_bias: RUN_ENV = MTL_DEBUG_LAYER=1 DM_TBUF_ALIGN=16
+diff --git a/dm/gfx/tests/t_fresh_buffer.m b/dm/gfx/tests/t_fresh_buffer.m
+new file mode 100644
+index 00000000..eea96519
+--- /dev/null
++++ b/dm/gfx/tests/t_fresh_buffer.m
+@@ -0,0 +1,65 @@
++// A float buffer texture a dispatch writes for the first time starts from zeros (nvn_mtl.m fresh_buffers_zero, profile key fresh_buffer_zero, DM_NVN_FRESH_BUFFER_ZERO). Unreal's Niagara leaves
++// particle attributes unwritten that its sprite shader reads as a colour; Hogwarts Legacy drew the memory's old bytes as a colour of 6e33 and the picture flashed white. The kernel below writes
++// only the second half of its buffer, as that simulation shader does. With the switch off ("off") every old value stays
++#include "../nvn/nvn_mtl.m"
++#include "t_mtl4.h"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { N = 256, TID = 710 };
++static const float OLD = 6.36883e33f;
++static prog_t g_kf = {.serial = 971001}, g_ku = {.serial = 971002}, g_kr = {.serial = 971003};
++static uint8_t *g_pool; static uint64_t g_serial = 971010;
++static void shader(id<MTLLibrary> lib, NSString *name, prog_t *pg, int dpf, int rw) {
++    NvProg *p = [NvProg new]; NvShader *cs = [NvShader new];
++    p->sh[5] = cs; cs->stage = 5; cs->fn = t4_fn(lib, name);
++    cs->arg_len = [cs->fn newArgumentEncoderWithBufferIndex:0].encodedLength;
++    cs->rf.tg[0] = 64; cs->rf.tg[1] = cs->rf.tg[2] = 1; cs->rf.nb = 1;
++    cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .rw = rw, .dtt = MTLTextureTypeTextureBuffer, .dpf = dpf, .reg = 0, .aid = 0};
++    serial_put(pg->serial, p);
++}
++static tex_t *texture(int slot, int fmt, int width) {   // a new buffer texture at the slot's 4 KB of the pool, which hold old values
++    static tex_t t[8]; tex_t *x = &t[slot]; float *d = (float *)(void *)(g_pool + 65536 + slot * 4096); for (int i = 0; i < 1024; i++) d[i] = OLD;
++    *x = (tex_t){.magic = MAGIC('T','E','X',0), .serial = g_serial++, .mem = (uint8_t *)d};
++    x->d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = fmt, .flags = NVN_TEXTURE_FLAGS_IMAGE, .width = width, .height = 1, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&x->d, &x->L); mtl_tex_init(x); mtl_reg_tex(TID + slot, x, NULL); return x;
++}
++static void begin(void) { mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R); }
++static void run(prog_t *pg, int slot) { S.cprog = pg; S.img[5][0] = (uint64_t)(TID + slot); p_dispatch dp = {.x = N / 64, .y = 1, .z = 1}; dispatch(&dp); }
++static void end(void) { uint64_t f = mtl_sub_commit(); CHECK(mtl_wait(f, 5000000000ull), "the submission completes"); mtl_drain(); CHECK(!mtl_last_commit_error(), "no GPU error"); }
++static int all(const tex_t *t, int lo, int hi, float v) { const float *d = (const float *)(const void *)t->mem; for (int i = lo; i < hi; i++) if (d[i] != v) return 0; return 1; }
++int main(int argc, char **argv) { @autoreleasepool {
++    int on = !(argc > 1 && !strcmp(argv[1], "off")); setenv("DM_NVN_FRESH_BUFFER_ZERO", on ? "1" : "0", 1);
++    mtl_init(); NSError *error = nil;
++    id<MTLLibrary> lib = t4_lib(@"#include <metal_stdlib>\nusing namespace metal;\n"
++        "struct F { texture_buffer<float, access::read_write> t [[id(0)]]; }; struct U { texture_buffer<uint, access::read_write> t [[id(0)]]; };\n"
++        "kernel void wf(constant F &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i >= 128) a.t.write(float4(2.0), i); }\n"
++        "kernel void wu(constant U &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i >= 128) a.t.write(uint4(0x40000000), i); }\n", nil, &error);
++    CHECK(lib != nil, "the kernels compile"); if (!lib) return 1;
++    shader(lib, @"wf", &g_kf, NVN_DPF_FLOAT, 1); shader(lib, @"wu", &g_ku, NVN_DPF_UINT, 1); shader(lib, @"wf", &g_kr, NVN_DPF_FLOAT, 0);
++    size_t psz = 1u << 20; if (posix_memalign((void **)&g_pool, getpagesize(), psz)) return 1;
++    memset(g_pool, 0, psz); mtl_pool_add(g_pool, psz);
++    float unwritten = on ? 0 : OLD;
++    // 1. The first write: what the kernel leaves is zero, what it writes is there, the memory past the texture is not touched
++    tex_t *a = texture(0, NVN_FORMAT_R32F, N); begin(); run(&g_kf, 0); end();
++    CHECK(all(a, 128, N, 2), "the kernel's own writes stand: the fill came before them");
++    CHECK(all(a, 0, 128, unwritten), on ? "what it left unwritten is zero" : "off: what it left unwritten keeps the old content");
++    CHECK(all(a, N, 1024, OLD), "the memory past the texture keeps its content");
++    // 2. Only the first write: content from before a later dispatch stays (an emitter's simulation writes the same buffer again)
++    for (int i = 0; i < 128; i++) ((float *)(void *)a->mem)[i] = 5;
++    begin(); run(&g_kf, 0); run(&g_kf, 0); end(); CHECK(all(a, 0, 128, 5) && all(a, 128, N, 2), "a later dispatch keeps what the buffer holds");
++    // 3. A new texture under the same ID starts from zeros again
++    a = texture(0, NVN_FORMAT_R32F, N); begin(); run(&g_kf, 0); end(); CHECK(all(a, 0, 128, unwritten), "a new texture under the same ID is a new buffer");
++    // 4. Left alone: a width that is no whole group of 64, another format, a slot the shader only reads
++    tex_t *b = texture(1, NVN_FORMAT_R32F, N - 6), *c = texture(2, NVN_FORMAT_R32UI, N), *d = texture(3, NVN_FORMAT_R32F, N);
++    begin(); run(&g_kf, 1); run(&g_ku, 2); run(&g_kr, 3); end();
++    CHECK(all(b, 0, 128, OLD), "a width that is not a multiple of 64 keeps its content"); CHECK(all(c, 0, 128, OLD), "an integer buffer keeps its content");
++    CHECK(all(d, 0, 128, OLD), "a slot the shader does not write keeps its content");
++    CHECK(mtl_fresh_buffer_fills() == (on ? 2u : 0u), "the number of fills");
++    printf("t_fresh_buffer%s: %d checks, %d failed\n", on ? "" : " off", checks, failed);
++    return failed != 0;
++} }
+diff --git a/dm/gfx/tests/t_pcm_kernel.m b/dm/gfx/tests/t_pcm_kernel.m
+index 45445a03..c19a25e5 100644
+--- a/dm/gfx/tests/t_pcm_kernel.m
++++ b/dm/gfx/tests/t_pcm_kernel.m
+@@ -43,6 +43,10 @@ int main(void) { @autoreleasepool {
+     if (!build(dir, "00000000000000a1_00000000000000c1", k_const) || !build(dir, "00000000000000a1_00000000000000d1", k_plain)) { fprintf(stderr, "the kernels did not compile\n"); return 2; }
+     setenv("DM_NVN_PCM_DIR", tmp, 1); setenv("DM_NVN_PCM", "1", 1); unsetenv("DM_NVN_PCM_SKIP");
+     mtl_init();
++    // the viewport bounds the pixels a kernel writes (pcm_run), as the rasterizer clips to it: pixels whose centres lie in it
++    CHECK(pcm_vp_edge(0) == 0 && pcm_vp_edge(960) == 960 && pcm_vp_edge(60) == 60, "a whole viewport edge is that pixel");
++    CHECK(pcm_vp_edge(33.75f) == 34 && pcm_vp_edge(33.25f) == 33 && pcm_vp_edge(33.5f) == 33, "a fractional edge counts the pixels whose centres lie before it");
++    CHECK(pcm_vp_edge(-8) == -8, "an edge off the target stays off it");
+     CHECK(!pcm_kernel(VK, FC, 0), "the first ask gives no pipeline: it is built in the background");
+     id<MTLComputePipelineState> pc = kernel_of(VK, FC), pp = kernel_of(VK, FP);
+     CHECK(pc != nil, "a kernel with constants that have no default gets its pipeline");
+diff --git a/dm/gfx/tests/t_stale_float.m b/dm/gfx/tests/t_stale_float.m
+index 84eaef2a..f26d723f 100644
+--- a/dm/gfx/tests/t_stale_float.m
++++ b/dm/gfx/tests/t_stale_float.m
+@@ -132,6 +132,15 @@ int main(void) { @autoreleasepool {
+     ok = 1; for (int i = 0; i < W * H * 4; i++) ok &= i == 4 * 3 + 0 ? (hout[i] & 0x7c00) == 0x7c00 : i == 4 * 3 + 1 ? hout[i] == HALF_INF : hout[i] == HALF_ONE;
+     CHECK("CPU_UNCACHED RGBA16F keeps NaN and Inf content in both modes", ok);
+ 
++    // 9b. The same with COMPRESSIBLE, a transient render target over reused memory (Hogwarts Legacy) -> zeros by default; all finite -> content in both modes
++    readback(NVN_FORMAT_RGBA16F, 8, cpu_unc, NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE, hin, 9990, hout);
++    ok = 1; for (int i = 0; i < W * H * 4; i++) ok &= keep ? (i == 4 * 3 + 0 ? (hout[i] & 0x7c00) == 0x7c00 : i == 4 * 3 + 1 ? hout[i] == HALF_INF : hout[i] == HALF_ONE) : hout[i] == 0;
++    CHECK("CPU_UNCACHED COMPRESSIBLE RGBA16F with NaN starts from zeros (kept under DM_NVN_STALE_FLOAT=1)", ok);
++    for (int i = 0; i < W * H * 4; i++) hin[i] = HALF_ONE;
++    readback(NVN_FORMAT_RGBA16F, 8, cpu_unc, NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE, hin, 9991, hout);
++    ok = 1; for (int i = 0; i < W * H * 4; i++) ok &= hout[i] == HALF_ONE;
++    CHECK("CPU_UNCACHED COMPRESSIBLE RGBA16F, finite, keeps its content", ok);
++
+     // 10. 1x1 R32F block-linear (512-byte GOB): +Inf in padding (offset 4 and all padding) preserves 1.0; +Inf in the real texel zeroes by default and is kept with DM_NVN_STALE_FLOAT=1
+     {
+         nvn_texdesc d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_R32F, .width = 1, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+diff --git a/dm/host/Makefile b/dm/host/Makefile
+index 520ebdb0..8d79c2fa 100644
+--- a/dm/host/Makefile
++++ b/dm/host/Makefile
+@@ -145,7 +145,7 @@ MENU_SDK := $(shell xcrun --show-sdk-path 2>/dev/null)
+ MENU_LIBS = -L$(MENU_SDK)/usr/lib/swift -framework SwiftUI -framework Combine -framework PDFKit   # PDFKit: Manual & documents' PDFs (GameDocumentsViewer.swift)
+ $(MENU_OBJ): $(MENU_SWIFT) $(MENU_H) Makefile ../mac/min_os.mk
+ 	@mkdir -p $(dir $@)
+-	xcrun swiftc -c -wmo -O -g -swift-version 6 -parse-as-library -sdk $(MENU_SDK) -target arm64-apple-macos$(MACOS_MIN) -module-name DmGameMenu -module-cache-path gen/menu/cache -import-objc-header ../mac/GameMenuMac-Bridging.h -o $@ $(MENU_SWIFT)
++	xcrun swiftc -c -wmo -O -g -swift-version 6 -parse-as-library -sdk $(MENU_SDK) -plugin-path $(shell xcode-select -p)/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins -target arm64-apple-macos$(MACOS_MIN) -module-name DmGameMenu -module-cache-path gen/menu/cache -import-objc-header ../mac/GameMenuMac-Bridging.h -o $@ $(MENU_SWIFT)
+ .PHONY: game_menu
+ game_menu: $(MENU_OBJ)
+ ifneq ($(filter ../%,$(filter-out ../gfx/%,$(HOST_SRC))),)
+diff --git a/dm/host/tests/t_symbols.c b/dm/host/tests/t_symbols.c
+index 406a16ff..a457aeb7 100644
+--- a/dm/host/tests/t_symbols.c
++++ b/dm/host/tests/t_symbols.c
+@@ -135,6 +135,28 @@ static void check_language_bindings(void) {
+     force_sec = forces; force_sec_n = 3;
+ }
+ 
++// Two modules export the same names: the earlier one's definition wins (operator new), but libopus's SILK tables stay each module's own, as their layouts differ by version
++// (EA SPORTS FC 24: sdk's decoder read main's tables and its voices hissed)
++static void check_own_definitions(void) {
++    static uint8_t a[0x100], b[0x100]; static const char names[] = "\0silk_NLSF_CB_WB\0_Znwm\0opus_custom";
++    static Elf64_Sym sa[3], sb[4]; static module_t first, second; static module_t *loaded[2];
++    sa[1] = (Elf64_Sym){.st_name = 1, .st_shndx = 1, .st_value = 0x10}; sa[2] = (Elf64_Sym){.st_name = 17, .st_shndx = 1, .st_value = 0x20};
++    sb[1] = (Elf64_Sym){.st_name = 1, .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = 0x40}; sb[2] = (Elf64_Sym){.st_name = 17, .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = 0x50};
++    sb[3] = (Elf64_Sym){.st_name = 1, .st_info = STB_GLOBAL << 4};   // the same name where the module only imports it
++    first.base = a; first.symtab = sa; first.strtab = names; first.nsym = 3; build_symhash(&first);
++    second.base = b; second.symtab = sb; second.strtab = names; second.nsym = 3; build_symhash(&second);
++    loaded[0] = &first; loaded[1] = &second; g_loaded = loaded; g_nloaded = 2;
++    int other, weak0;
++    assert(bind_sym(&second, &sb[1], &other, &weak0) == (uint64_t)(b + 0x40) && !other && !weak0);
++    assert(bind_sym(&second, &sb[2], &other, &weak0) == (uint64_t)(a + 0x20) && other);
++    assert(bind_sym(&second, &sb[3], &other, &weak0) == (uint64_t)(a + 0x10));
++    assert(bind_sym(&first, &sa[1], &other, &weak0) == (uint64_t)(a + 0x10) && !other);
++    static const char *const own[] = {"silk_NLSF_CB_WB", "eMeans", "tf_select_table", "_celt_autocorr", "_celt_lpc"}, *const shared[] = {"eMeans2", "_celt_lpc_x", "celt_silk_"};
++    for (size_t i = 0; i < sizeof own / sizeof *own; i++) assert(keeps_own_def(own[i]));
++    for (size_t i = 0; i < sizeof shared / sizeof *shared; i++) assert(!keeps_own_def(shared[i]));
++    g_loaded = NULL; g_nloaded = 0; reset_sections();
++}
++
+ static void check_sdk_modules(void) {
+     uint8_t ro[64] = {0};
+     strcpy((char *)ro + 16, "NintendoSDK_nnSdk-13_3_5");
+@@ -327,11 +349,13 @@ int main(void) {
+     g_loaded = NULL; g_nloaded = 0; force_sec = forces; force_sec_n = 3;
+     reset_sections();
+     check_language_bindings();
++    check_own_definitions();
+     check_sdk_modules();
+     check_swkbd_workbuf_offset();
+     puts("swkbd work-buffer locator: decodes SDK 1/3-5/6-16/18+/future offsets and fails closed on mismatch/ambiguity/bounds: OK");
+     puts("Language list and count: verified SDK exports and paired host fallback: OK");
+     puts("Guest aliases: bound to the loaded definition over the module's own, orphan left as bound, alias to a taken-over name rejected: OK");
++    puts("Own definitions: libopus's silk_*, eMeans and CELT internals stay each module's own, other shared names bind to the earlier module: OK");
+     puts("Symbol indexes: collisions, duplicate precedence/rejection, misses, wrappers, 4096 reusable stubs and the OpenGL / Vulkan stop: OK");
+     return 0;
+ }
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+index 4a9f83b1..7f353185 100644
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -332,6 +332,7 @@ DM_NVN_FB_TILE_EARLY	switch	`1` (default on the Mac; off on iOS until a Breath o
+ DM_NVN_FLATTEN_UNLOCKED	switch	On by default; `0` restores taking `g_sub_mu` across `nvn_queue_submit`'s command-buffer flatten (legacy locked flatten + `DM_NVN_SUB_YIELD` path) instead of decoupling flatten from `g_sub_mu` (`nvn_queue.inc` `nq_flatten_unlocked_on`)
+ DM_NVN_FLUSH_FILL	switch	`0` starts a new GPU texture in a CPU-writable pool as zeros; by default one whose storage the game flushed before its first use is filled from that storage once
+ DM_NVN_FRAMES	diagnostic	`=<N>` prints the NVN call table frame by frame for the first N frames (default 3)
++DM_NVN_FRESH_BUFFER_ZERO	switch	`1` / `0` overrides the profile's `fresh_buffer_zero`: an R32F buffer texture whose element count is a multiple of 64 is filled with zeros on the GPU before the first dispatch that writes it (`fresh_buffers_zero` in `nvn_mtl.m`)
+ DM_NVN_FT_CACHE	switch	`0` turns off the cache of fragment argument table writes across draws (on by default: an address the slot already holds is not written again), for A/B runs
+ DM_NVN_GEOMETRY_COLOR	switch	full retains inactive geometry color attachments; default omits them only when attachment bounds and state prove equivalence.
+ DM_NVN_GEOMETRY_COMPUTE	diagnostic	split ends the geometry compute encoder after each stage for comparison; default combines compatible stages.
+@@ -494,7 +495,7 @@ DM_NVN_SPARSE_LOG	switch	`0` checks a sparse texture made whole (not placement s
+ DM_NVN_SPARSE_TILES	switch	`0` makes a sparse texture of 64 MB or more whole, as before; by default it is a Metal placement sparse texture with only the mapped tiles backed
+ DM_NVN_SPARSE_VOLATILE	switch	`0` keeps empty sparse tile heaps non-volatile, as before; by default a placement heap the sparse tiles come from (lazy depth textures, sparse pools) every tile of which has been free, past the GPU's fence, for 2 s (at once at a memory trim) is marked `MTLPurgeableStateVolatile`, so it leaves the app's footprint and the system may take it under pressure; the first tile taken from it again makes it non-volatile, and one the system emptied is replaced by a new heap at its index (`nvn_mtl.m` `sp_vol_sweep_at`, `spv_take`). `DM_NVN_CACHE_VOLATILE=0` turns it off too. The memory line counts them (`sparse tile heaps`). Kept in player builds
+ DM_NVN_STAGE_POOL_MB	switch	`=<MB>` caps the upload staging pool, where a batch's retired temporary 32 MB staging blocks stay resident for the next burst instead of leaving the residency set and being freed (`nvn_mtl.m` `up_pool_put`; ported from S2Arm 01afd92a, 6e708d3e); `0` frees them after each batch, as before. By default 128 MB on iOS and 512 MB on the Mac; the pool goes after 5 s unused, at once when the headroom to the memory limit is under 1 GB, at a memory trim and going to the background. Kept in player builds, for the phone A/B
+-DM_NVN_STALE_FLOAT	switch	`1` fills a new floating-point texture in a `CPU_NO_ACCESS` pool from its storage as it is, NaN and infinity included; by default storage with any non-finite float element starts the texture from zeros (`storage_has_nonfinite` in `nvn_mtl.m`)
++DM_NVN_STALE_FLOAT	switch	`1` fills a new floating-point texture in a `CPU_NO_ACCESS` pool, or a `COMPRESSIBLE` one in a `CPU_UNCACHED` pool, from its storage as it is, NaN and infinity included; by default storage with any non-finite float element starts the texture from zeros (`storage_has_nonfinite` in `nvn_mtl.m`)
+ DM_NVN_STENCIL_SPLAT	switch	`0` lets a stencil-only texture view (a stencil-mode view or a texture built in stencil mode) read (stencil, 0, 0, 1), as before; by default one with no swizzle of the game's reads the stencil in all four channels, as Unreal's CustomStencil reads it from .g (FINAL FANTASY RESONANCE, SMT V) (`nvn_mtl.m` `tex_by_id_ptr`; ported from S2Arm 5e8c07f26; rendering.md; kept in player builds)
+ DM_NVN_STORAGE_FIRST_USE	switch	`0` keeps a sampled block-compressed texture in a CPU-writable pool to the one-time fill instead of making it CPU-written when its storage holds data at first use (on by default; `tex_cpu_content`), to measure it
+ DM_NVN_SUBMIT_PROBES	diagnostic	`0` / `off` / `lean` measures submit scopes by wall-clock only with zero Mach kernel traps (default in lean mode unless `DM_DIAG=1`); unset / `1` / `default` reads one `THREAD_BASIC_INFO` call on a kept port plus `thread_selfcounts` and `TASK_EVENTS_INFO` (~0.9 us a scope); `full` reads `clock_gettime` plus a thread port made and released per kernel-time reading (~1.6 us a scope; `nvn_queue.inc` `nq_cost_begin`)
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+index d076f9e6..cdfcb3eb 100644
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -2546,6 +2546,7 @@ NX 18 is Metal 4 only and renders NVN games only. The Vulkan layer (`dm/gfx/vk/h
+ - **Cause:** Apple GPUs. A render pass costs a fixed 15-40 µs however little it draws: plain Metal on an M4 Max, a dependent chain of 8x8 to 256x256 one-draw passes, 27-42 µs a pass, against 2.5-7 µs a step for the same chain as compute dispatches (NX18-X2.0 tinybench). The host's barriers are not it: `DM_NVN_BARRIER=game` (no full barrier before each pass) left the passes' time as it was.
+ - **Fix:** general, on for every game while each is tested with it (profile key `pass_compute`, `off` for a game that shows a fault; `DM_NVN_PCM` overrides: `0`, `1`, `ab`): such a pass runs as one dispatch of a kernel made offline for its vertex / pixel shader pair (`dm/gfx/tools/dmsh_pcomp.py`, built by `dmsh_build.py` as `<vertex>_<pixel>_pc` for the pairs of the pipeline record's K rows and the profile's `pass_compute.tsv`). A threadgroup is 8x8 pixels; lanes 0-5 run the vertex shader's pulling entry once per index into threadgroup memory; each lane finds its pixel's triangle, interpolates the inputs (perspective, linear, flat), runs the pixel shader's body (its implicit-LOD samples take their gradients from the 2x2 lane quad), and writes the targets with the colour attachment's blending and write mask, after a depth test against the depth target when the pass has one; an occlusion query's slot gets the passing pixels. The host (`nvn_mtl.m` `pcm_plan`, `pcm_scan`, `pcm_samples_rt`, `pcm_run`) takes a pass whose one draw has one or two triangles, no depth or stencil write, stencil test, depth bounds or polygon offset, no discard, alpha test, logic operation, advanced or second-source blending or storage writes, samples no level it writes, and is the pass's only draw or clear (a scan of the recorded commands); it attaches the targets as the pass would and dispatches in the copy encoder behind its barrier. A pair with no kernel keeps its render pass and is written to the pipeline record as a K row; a kernel's pipeline is built in the background (and by the prewarm for the lists' K rows), the render pass drawing until it is ready. Colour targets up to `DM_NVN_PCM_MAXPX` pixels (1 MP) are made shader-writable from creation (`pcm_usage`): made so on first use instead, a target left its family's shared heap. A resolution family gets the usage on every member when its largest size is within that limit and on none when it is over (`fam_usage`), as a heap is shared only among members of one usage and the usage takes lossless compression away (an 8192x8192 RGBA8 target on the Mac read flat in 0.254 ms with render-target and read usage, 0.48 ms with shader write, the same as noise): a larger family stays compressed, and its passes keep their render pass (`pcm_run` declines at 5). With `DM_NVN_FAMILY_NOCOMPRESS=1` every member gets it, as before. A family member whose heap holds another size is declined too (16), so its render pass clears the load ([valid-size tracking](#a-resolution-family-member-reads-another-sizes-compressed-blocks-as-garbage)).
+ - **Faults found on the way (Breath of the Wild, by bisection over pairs, `DM_NVN_PCM_SKIP`):** an RG11B10 target took negative values a render pipeline would store as 0, which darkened the scene through the exposure chain (the kernel clamps unsigned float targets at 0); level views of the targets were freed before the GPU ran the kernel, and the ID went to another texture the kernel then wrote (the hearts as a red block: views go through the deferred release).
++- **Pixels outside the viewport (Hogwarts Legacy, 2026-12-19):** the whole 3D picture flashed white, a frame at a time or for a whole shot, with the HUD and subtitles right, once the game's dynamic resolution had lowered the view. Unreal draws a smaller view (960x540) into targets of the full size (1280x720) with the scissor at the full target and only the viewport reduced. A rasterizer clips the full-screen triangle to the viewport; the kernel covered the triangle within the scissor, so it also wrote the pixels past the view from inputs that hold nothing there, and the bloom spread them. `pcm_run` now bounds the kernel's rectangle by the viewport too (`pcm_vp_edge`: the pixels whose centres lie in it); the kernels are unchanged. Mac, the same 40 s of a cutscene with the view held small: 87 of 194 frames white before, 8 of 196 after (the rest had another cause: [A particle's colour was never written](#a-particles-colour-was-never-written)), 0 of 194 with `DM_NVN_PCM=0`. To force it on the Mac: `cvarf` on `r.DynamicRes.TargetedGPUHeadRoomPercentage` to 95.
+ - **Measured:** Breath of the Wild, Great Plateau, Mac (`DM_NVN_PCM=ab`, `DM_AB=600`): render passes about 145 → 92 a frame, GPU mean 10.9 → 9.8 ms, p50 11.95 → 11.2.
+ - **Check:** the picture against a run without kernels (hearts, scene brightness); `t_nvn`; `dm/gfx/tests/test_dmsh_pcomp.py` (the composer on a synthetic pair, compiled for both platforms). Not yet run on an iPhone or on Tears of the Kingdom.
+ - **Under Ultrawide's camera (2026-11-28; `DM_NVN_PCM_ASPECT`):** `pcm_run` declined every pass while the camera was wider than 16:9 (`dm_game_aspect() > 0`), so Tears of the Kingdom, which the owner plays with Ultrawide, ran none of its one-draw passes as compute (NX18-X2.0 zelda-ghidra-2026-11-28.md, E3). The reason holds only for some targets: a pass run as compute opens no render pass, so neither the learning of the final picture (`nvn_aspect_canvas_pass`, in `rp_begin_ex_`) nor the HUD squeeze (`draw_`, on the final picture) sees it ([Tears of the Kingdom's Ultrawide camera](../../dm/games/0100F2C0115B6000/README.md#ultrawides-camera-dm_mod_ultrawide-current)). Now a pass keeps its render pass under the camera only when its colour target 0, attached as `rp_begin_ex_` attaches it, is the final picture (or the last candidate for it), a window texture, or itself a candidate (16:9, at least 640 wide, level 0, no depth, RGB10A2 or floating point: what a later window pass could make the final picture) (`nvn_aspect.h` `nvn_aspect_pcm_ok`, `nvn_mtl.m` `pcm_aspect_ok`, before the pair's kernel is asked for); the game's other targets (blur, luminance and mip ladders, small or not 16:9, mip levels, with depth) may run as compute. The final picture is learnt the same either way, since `nvn_aspect_canvas_pass` ignores passes that are neither candidates nor window passes, and the squeeze is untouched. Declines count at 17 on the `pass-as-compute … declined at:` line; `pass-as-compute under Ultrawide's camera: N passes allowed, M kept their render pass` at the first decline and every 4,096 passes. On by default; `DM_NVN_PCM_ASPECT=0` declines every pass under the camera, as before. Check: `make -C dm/gfx/tests GAME=<id> t_aspect && dm/gfx/tests/t_aspect` (the final picture, a window texture and a candidate keep their render pass; a small blur, a mip level and an RGBA8 target may not; `=0` none; the final picture learnt the same with the allowed passes left out; the squeeze cases as before). TotK has no pass-as-compute kernels yet (no K rows: its shader rebuild is the game agent's), so nothing changes on screen until it has. Phone check, once it has: Tears of the Kingdom with Ultrawide on, the HUD and menus at their own shape in the middle band as before, and the `allowed` count above zero.
+@@ -2590,3 +2591,18 @@ NX 18 is Metal 4 only and renders NVN games only. The Vulkan layer (`dm/gfx/vk/h
+ - **Fix:** `dm/gfx/nvn/nvn_mtl.m` adds `mfx_rt_suspend` / `mfx_rt_resume` to temporarily drop a `POLICY_RR` thread to `THREAD_STANDARD_POLICY` and restore its time-constraint policy immediately after. Async builds on `dlss_build_queue()` run detached at `QOS_CLASS_USER_INITIATED` (`DISPATCH_BLOCK_DETACHED | DISPATCH_BLOCK_ENFORCE_QOS_CLASS`) under `mfx_rt_suspend`; synchronous scaler creation and the first `[sc encodeToCommandBuffer:cb]` per `(scaler, iw, ih)` (`dlss_scaler.ane_wh`) are bracketed with `mfx_rt_suspend` / `mfx_rt_resume` (zero syscalls on steady-state frames).
+ - **Check:** `dm/gfx/tests/t_dlss_scaler.m` (`mfx_rt_suspend` drops `POLICY_RR` to standard and `mfx_rt_resume` restores `POLICY_RR`) and `dm/gfx/tests/t_dlss_mfx.m`.
+ - **Found on:** [Star Fox](../../dm/games/0400E88025B1A000/README.md) (docked `3ad2fa70fdae`), [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](../../dm/games/0400FF500E34A001/README.md), [Fast Fusion](../../dm/games/040041E0212AE000/README.md), and [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md).
++### A particle's colour was never written
++
++- **Symptom:** the whole 3D picture flashes white for a frame, or every second frame for a second or so, with the HUD and subtitles right. No red line in the log. Seen while particles are on screen.
++- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md) (Unreal Engine 4, 1.0.5; Mac and iPhone, 2026-12-19), once the same flashes from [pixels outside the viewport](#one-draw-passes-as-compute-dispatches) were gone.
++- **Cause:** Unreal's Niagara keeps GPU particles in two R32F buffer textures that take turns (11264 elements: 176 attributes of 64 particles) and allocates them without clearing them. The simulation shader (`dbee8bbdf4f532b6`) writes attributes 50 to 170; the sprite vertex shader (`02e6ba8b882281e6`) reads its colour from attributes 9 to 12, which nothing writes. It draws whatever the memory held before. On the host that included values up to 1e36, in the same memory for as long as the emitter lived, and the bloom and exposure passes spread them over the picture.
++- **Fix:** profile key `fresh_buffer_zero on` (`nvn_mtl.m` `fresh_buffers_zero`; `DM_NVN_FRESH_BUFFER_ZERO=1` / `0` overrides it): before the first dispatch that writes an R32F buffer texture whose element count is a multiple of 64, a GPU fill in the same submission sets it to zero. Once per texture object; buffers that are only read, integer buffers and other widths are left alone. Per game, as a game could fill part of such a buffer from the CPU and let a shader write the rest.
++- **Log:** `float buffer texture ser=… (11264 elements) starts from zeros before its first write, by … (N so far …)` at the 1st, 2nd, 4th, 8th … fill.
++- **Check:** `check_t_fresh_buffer` (the switch on and off). On the Mac with the view held small: without it, sprites with such a colour in 1,584 of 1,970 sampled draws of a run that flashed; with it, none in four runs and no white frame in 400.
++
++### Storage of a colour texture that held other data
++
++- **Symptom:** a new floating-point texture starts with NaN or infinity, which temporal passes keep and spread.
++- **Cause:** `tex_init_fill` checked the storage of a new float texture for non-finite values only in a `CPU_NO_ACCESS` pool. Hogwarts Legacy makes its volumes and targets with `COMPRESSIBLE` in a `CPU_UNCACHED` pool, where the CPU's old bytes of another use were taken as the texture's content.
++- **Fix:** every game: the check also covers a `COMPRESSIBLE` texture in a `CPU_UNCACHED` pool. Storage with any non-finite element starts the texture from zeros; other storage is taken as before. `DM_NVN_STALE_FLOAT=1` takes it as it is.
++- **Check:** `check_t_stale_float`, case 9b.
