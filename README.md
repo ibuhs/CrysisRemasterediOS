@@ -62,6 +62,8 @@ Each problem is written up with its symptom, cause and test in **[docs/FIXES.md]
 | 3 | Almost no shaders found | CryEngine packs them in archives of its own kind | [0001](patches/0001-crysis-shader-caches.patch) |
 | 4 | A freeze at Start Game | Two threads waiting for each other | [0005](patches/0005-crysis-profile.patch) |
 | 5 | Cheats don't work on iPhone | Signed code can't be changed while it runs | [0003](patches/0003-built-in-cheats.patch) |
+| 6 | A level change stayed on the loading screen | Threads that read files were never woken again | [0006](patches/0006-level-changes-and-locks.patch) |
+| 7 | The game could close in the middle of play | The engine's locks were given back too early for the iPhone's processor | [0006](patches/0006-level-changes-and-locks.patch) |
 
 ### Start Game, in short
 
@@ -70,6 +72,10 @@ Choosing **Start Game** opened the first level's file, and a quarter of a second
 Crysis runs its single-player campaign as a server and a player in one program. They find each other through the network, at the address every computer uses for itself. NX 18 refuses every network call, so the player never reached its own server.
 
 The fix is a tiny network that exists only **inside the app**. The server and the player can reach each other, and nothing can reach the outside.
+
+## Inside Xenith
+
+The game can also be built as a part of [Xenith](https://github.com/ibuhs/Xenith), with its library, drawn controllers and backups instead of an app of its own: [how to](https://github.com/ibuhs/Xenith/blob/main/switch/nx18/README.md).
 
 ## Getting started
 

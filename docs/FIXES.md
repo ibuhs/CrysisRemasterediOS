@@ -8,7 +8,7 @@ What each problem looked like, why it happened, what fixed it, and how that was 
 | Engine | Saber Interactive's Switch version of CryEngine, with NVN graphics |
 | Starting point | This branch of NX 18 had no profile for the game. The first one, and the shader reader, come from [NXNative](https://github.com/seedds/nxnative) |
 
-**Contents:** [1 Start Game](#1-start-game-went-back-to-the-menu) · [2 60 FPS](#2-from-30-to-60-fps) · [3 Shaders](#3-almost-no-shaders-were-found) · [4 The freeze](#4-a-freeze-at-start-game) · [5 Cheats](#5-cheats-in-signed-code) · [6 The Mac version](#6-the-mac-version) · [7 Shared fixes](#7-fixes-shared-with-other-games) · [Known issue](#known-issue-a-hot-start-stays-at-30-fps)
+**Contents:** [1 Start Game](#1-start-game-went-back-to-the-menu) · [2 60 FPS](#2-from-30-to-60-fps) · [3 Shaders](#3-almost-no-shaders-were-found) · [4 The freeze](#4-a-freeze-at-start-game) · [5 Cheats](#5-cheats-in-signed-code) · [6 The Mac version](#6-the-mac-version) · [7 Shared fixes](#7-fixes-shared-with-other-games) · [8 The loading screen](#8-a-level-change-that-never-ended) · [9 Ending threads](#9-two-threads-that-could-block-each-other-at-a-level-change) · [10 Locks](#10-a-crash-in-play-locks-given-back-too-early) · [Known issue](#known-issue-a-hot-start-stays-at-30-fps)
 
 ## 1. Start Game went back to the menu
 
@@ -69,6 +69,32 @@ What each one does: [CHEATS.md](CHEATS.md).
 ## 7. Fixes shared with other games
 
 Patches 0003 and 0004 also carry the engine fixes from [HogwartsiOS](https://github.com/ibuhs/HogwartsiOS): clear Opus voices, and no white flashes from pixels outside a lowered view or from leftover data in new textures. Crysis did not need them, but the app was built and played with them.
+
+## 8. A level change that never ended
+
+- **Symptom:** the loading screen stayed for good on the way into Recovery, with its hints still changing. Seen on an iPhone, and in 4 of 6 tries on a Mac.
+- **Cause:** the threads that read files stop while more than 10 MB waits to be unpacked, and only a *new* request wakes them again. The main thread was waiting for a file already on their list and sent no new one, so nobody moved.
+- **Fix:** while requests are waiting, those threads look again every 5 ms.
+- **Checked by:** nine level changes into Recovery on a Mac, all finished, four of them with the limit lowered to 1 MB.
+- **Patch:** [0006](../patches/0006-level-changes-and-locks.patch)
+
+## 9. Two threads that could block each other at a level change
+
+- **Symptom:** a level change stays black for good. Seen in [Crysis 2 Remastered](https://github.com/ibuhs/Crysis2RemasterediOS); this game has the same code, but never did it in normal play.
+- **Cause:** two threads end at the same time. One waits for the other while holding the list of ended threads, which the other still needs, because a thread that deletes itself runs the ending function twice.
+- **Fix:** the second run, which has nothing left to do, is left out.
+- **Checked by:** holding one of the threads back for 3 seconds on a Mac. Without the fix the first level change never ended; with it, three in a row did.
+- **Patch:** [0006](../patches/0006-level-changes-and-locks.patch)
+
+## 10. A crash in play: locks given back too early
+
+- **Symptom:** the game closed in the middle of play on an iPhone.
+- **Cause:** CryEngine takes a lock properly but gives it back with an ordinary write. On the iPhone's processor another core may see that write *before* the data the lock protects; the Switch's processor did not show it. The engine's memory allocator could then hand the same block to two threads, and one overwrote the other.
+- **Fix:** every such write now waits behind a memory barrier: 774 places in 228 functions, found by [`lock_release.py`](../patches/0006-level-changes-and-locks.patch). The build stops if it finds a different number.
+- **Checked by:** running the game's own allocator on a Mac from 2 to 6 threads. Without the barriers a block went to two owners within seconds in every run, with them never, in runs of 10 seconds.
+- **Patch:** [0006](../patches/0006-level-changes-and-locks.patch)
+
+These fixes were made for the game [inside Xenith](https://github.com/ibuhs/Xenith/blob/main/switch/nx18/README.md) on an iPhone Duo. The patch here gives the same game code, byte for byte; the separate app has not been played with it yet.
 
 ## Known issue: a hot start stays at 30 FPS
 

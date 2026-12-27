@@ -1,0 +1,344 @@
+diff --git a/dm/games/0100E66010ADE000/patches.py b/dm/games/0100E66010ADE000/patches.py
+index cdcfe456..5109c0a8 100644
+--- a/dm/games/0100E66010ADE000/patches.py
++++ b/dm/games/0100E66010ADE000/patches.py
+@@ -1,6 +1,7 @@
+ """Crysis Remastered: a 60 Hz render thread and frame limiter, and the player's cheats as switches in the game's code."""
+ import struct
+-from nso_asm import ADRP, B, BL, CBNZW, LDP_POST, LDRX, STP_PRE
++import lock_release
++from nso_asm import ADRP, B, BEQ, BL, CBNZW, CMPR, LDP, LDP_POST, LDRX, STP_PRE
+ 
+ # Keep the low half of 0.022f (0x3958). Changing the high half from
+ # 0x3cb4 to 0x3c87 gives 16.51 ms, just under the 60 Hz interval.
+@@ -102,7 +103,48 @@ def render_lock(ctx):
+     ctx.put(site, [B(site, start)], menu_lock)
+ 
+ 
+-def stubs(ctx): cheats(ctx); render_lock(ctx)
++# A level change could stay on the loading screen for good (Recovery entered from Contact on a phone, from Rescue and Contact on a Mac, 4 of 6 tries). CryEngine's file threads stop taking requests
++# while more than sys_streaming_memory_budget (10 MB) of read data waits to be unpacked: the thread puts the request back on its list and sleeps on its event (main+0x2620a1c). Nothing
++# wakes it when that memory is free again, only the next request does. A main thread that waits for one of the requests on the list (CReadStream::Wait, main+0x2628b10, here for
++# terrain\cover.ctc) sends no other, so both wait for ever: the list held 14 requests with 0 bytes in use. With requests on its list the thread now sleeps 5 ms and looks again;
++# with an empty list it waits for the event as before. The budget itself stays
++stream_wake = 'CryEngine file threads: look again after 5 ms while requests wait for streaming memory'
++wait_event = 0x2a137e0      # main's import nn::os::WaitLightEvent
++
++
++def stream_budget(ctx):
++    site = 0x2620a1c
++    ctx.site(site, struct.pack('<I', BL(site, wait_event)).hex())      # x0 = the event, x19 = the thread's object, its list at +0x198 / +0x1a0; x8 / x9 are dead here
++    start = ctx.here(); event = start + 24
++    for w in (LDP(8, 9, 19, 0x198), CMPR(8, 9), BEQ(start + 8, event),
++              0xd2896800, 0xf2a00980, B(start + 20, sleep_thread),      # x0 = 5,000,000 ns; the import returns behind the site
++              B(event, wait_event)): ctx.emit(w)
++    ctx.put(site, [BL(site, start)], stream_wake)
++
++
++# The deadlock of ended threads found in Crysis 2 Remastered (0100582010AE0000), whose level change stayed black for good: a CryThread's end (main+0x265cb0) takes the lock of the thread
++# list (main+0x3501ac8) and destroys the threads that ended before it, waiting for each while it holds the lock. A thread that deletes itself runs that function twice: in its destructor,
++# which puts it on the list, and again from its entry function (main+0x751088, main+0x7510dc). When another thread ends between the two, it waits for the first with the lock the first
++# needs. The second run has nothing to do (the thread's ID at +0x48 is -1 since the first, and the function leaves everything alone then), so the entry functions now leave it out
++thread_end = "CryThread: a thread that is on the list of ended threads does not take the list's lock again"
++end_thread, end_sites = 0x265cb0, (0x751088, 0x7510dc)
++
++
++# Crash on an iPhone (2026-12-26, Crysis Remastered, main+0x260f284): the small-block allocator's free list held a used block's data. Its locks are released by plain stores (lock_release.py);
++# lock_sites = the functions of the build that take such a lock, and their stores of zero
++lock_sites = (228, 774)
++
++
++def thread_ends(ctx):
++    start = ctx.here(); done = start + 16
++    for w in (0xf9402408, 0xb100051f, BEQ(start + 8, done),             # ldr x8,[x0,#0x48]; cmn x8,#1
++              B(start + 12, end_thread), 0xd65f03c0): ctx.emit(w)       # the function returns behind the site; done: ret
++    for site in end_sites:
++        ctx.site(site, struct.pack('<I', BL(site, end_thread)).hex())
++        ctx.put(site, [BL(site, start)], thread_end)
++
++
++def stubs(ctx): cheats(ctx); render_lock(ctx); stream_budget(ctx); thread_ends(ctx); lock_release.order(ctx, *lock_sites)
+ 
+ 
+ stubs.switches = True    # the cheats need a switch page (patch_nso.py SW_WANT)
+@@ -118,6 +160,15 @@ BINDING = [
+     {'what': menu_lock, 'now': 'build', 'goal': 'build', 'purpose': 'runtime',
+      'why': "a lock order fault of the game's own, which a console's timing seems to avoid",
+      'checked': "1.8.0 main: the stub run in an emulator with the lock free at once, after 1, 37 and 99 tries and never, with the registers and the stack compared (unicorn, 2026-12-19)"},
++    {'what': stream_wake, 'now': 'build', 'goal': 'game', 'purpose': 'runtime',
++     'why': "a wake-up the game's own streaming leaves out; Crysis 2 Remastered 1.3.0 has the same code at main+0x2bd3720 (not patched), Crysis 3 Remastered wakes the threads itself",
++     'checked': "1.8.0 on a Mac, level changes started from a debugger: into Recovery 9 of 9 finish, 4 of them with the budget at 1 MB; without the stub 4 of 6 stay on the loading screen. The stub run in an emulator with an empty and a filled list (unicorn, 2026-12-26)"},
++    {'what': lock_release.why, 'now': 'build', 'goal': 'engine', 'purpose': 'runtime',
++     'why': "CryEngine releases its test-and-set locks with a plain store, which Apple's cores may show before what the lock protects (228 functions, 774 stores); the same allocator as in Crysis 2 Remastered 1.3.0",
++     'checked': "1.8.0 rewritten main on a Mac, 2026-12-26: the game's own allocator (main+0x260e560, main+0x2611200) called by 2 to 6 threads hands out a block twice within seconds in every run without the barriers, never in 10 s runs with them (about 100 million blocks each)"},
++    {'what': thread_end, 'now': 'build', 'goal': 'game', 'purpose': 'runtime',
++     'why': "a lock order fault of the game's own: threads are destroyed under the lock that a thread needs to end; the same code as in Crysis 2 Remastered 1.3.0",
++     'checked': "1.8.0 on a Mac, 2026-12-26: not seen in normal play. With a thread that is on the list held up before the second run the first level change never ends without the stub at 3 s (ParticleCompute and WaterUpdate, read with a debugger), three changes finish at 300 ms; with the stub three changes finish at 3 s too. The stub run in an emulator with a running thread and one on the list (unicorn)"},
+     {'what': period, 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+      'checked': 'unique renderer constructors in 1.8.0 and v0, timed Contact skydive on 1.8.0',
+      'why': 'requires the matching sys_maxfps change. A renderer match alone cannot establish correct simulation timing in other games'},
+diff --git a/dm/tools/lock_release.py b/dm/tools/lock_release.py
+new file mode 100644
+index 00000000..235b8a63
+--- /dev/null
++++ b/dm/tools/lock_release.py
+@@ -0,0 +1,46 @@
++"""Locks of the game's own that are released by a plain store (CryEngine's test-and-set locks): the release gets a barrier.
++
++A lock is taken by an exclusive pair (ldxr; cbnz or cmp / b.ne; stxr, which the rewriter turns into ldaxr / stlxr) and released with `str wzr, [lock]`. Armv8 lets another core see that store before
++the stores the lock protects. The Switch's Cortex-A57 did not show it, Apple's cores do: Crysis Remastered's small-block allocator (main+0x260e560) then gave one free block to two threads within
++0.1 to 2 s when four threads of a Mac ran the game's own code, never with the barrier. A STUBS function calls order(ctx, functions, stores): every plain 32-bit store of zero in a function that takes such
++a lock runs behind `dmb ish`, in the patch area. Not only the releases: which store is one cannot be told for every lock, and a barrier only removes outcomes. Not covered: a lock released in another
++function than the one that takes it, and one released by a store of a register."""
++import bisect
++import struct
++from nso_asm import B
++
++DMB_ISH = 0xD5033BBF
++why = "CryEngine lock: what it protects is visible before its release (a plain store; Apple's cores reorder it)"
++
++
++def takes_lock(w, i):
++    """Is w[i] a 32-bit exclusive load whose value is tested before a store exclusive of the same address, or swapped with another?"""
++    a, b, c, d = (w[i:i + 4] + (0, 0, 0))[:4]
++    if a & 0xFFFF7C00 != 0x885F7C00: return False
++    rt, rn = a & 31, a >> 5 & 31
++    stores = lambda x: x & 0xFFE07C00 == 0x88007C00 and x >> 5 & 31 == rn
++    if b & 0xFF00001F == 0x35000000 | rt: return stores(c)                                             # cbnz wT
++    if b & 0xFF20FC1F == 0x6B00001F and rt in (b >> 5 & 31, b >> 16 & 31) or b & 0xFF0003FF == 0x7100001F | rt << 5:
++        return c & 0xFF00001F == 0x54000001 and stores(d)                                              # cmp wT; b.ne
++    return stores(b) and b & 31 != rt                                                                  # a swap
++
++
++def sites(w, starts):
++    """(functions that take a lock, their plain 32-bit stores of zero), as byte offsets; w = the text's words, starts = the sorted starts of its functions."""
++    fns = sorted({bisect.bisect_right(starts, 4 * i) - 1 for i, x in enumerate(w) if x & 0xFFFF7C00 == 0x885F7C00 and takes_lock(w, i)} - {-1})
++    out = []
++    for f in fns:
++        for o in range(starts[f], starts[f + 1] if f + 1 < len(starts) else 4 * len(w), 4):
++            x = w[o // 4]
++            if x & 0xFFC0001F == 0xB900001F and x >> 5 & 31 not in (18, 31): out.append(o)             # str wzr,[xN,#n]; not on the stack, and x18's are rewritten
++    return [starts[f] for f in fns], out
++
++
++def order(ctx, functions, stores):
++    if not hasattr(ctx, 'starts'): return      # docs_patches.py lists the stubs without a main's text; the patch file's BINDING names this one
++    w = tuple(ctx.orig_words(0, ctx.text_end // 4)); fns, found = sites(w, ctx.starts)
++    assert (len(fns), len(found)) == (functions, stores), f'lock releases: {len(fns)} functions and {len(found)} stores, checked with {functions} and {stores}'
++    for o in found:
++        ctx.site(o, struct.pack('<I', w[o // 4]).hex()); at = ctx.here()
++        for x in (DMB_ISH, w[o // 4], B(at + 8, o + 4)): ctx.emit(x)
++        ctx.put(o, [B(o, at)], why)
+diff --git a/dm/tools/patch_nso.py b/dm/tools/patch_nso.py
+index 351fa655..488dc179 100644
+--- a/dm/tools/patch_nso.py
++++ b/dm/tools/patch_nso.py
+@@ -2718,7 +2718,8 @@ if BUILD_ID in STUBS:
+                                base=0, others={}, found=None, fps_ready=False,
+                                unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES,
+-                               orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)))
++                               orig_words=lambda off, n: list(struct.unpack_from(f'<{n}I', ORIG_TEXT, off)),
++                               starts=starts, text_end=TEXT_END)   # the text's functions, for a stub that reviews all of them (lock_release.py)
+     STUBS[BUILD_ID](st)
+     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+     RENDER_SCALE = st.render_scale
+diff --git a/dm/tools/tests/test_crysis_stream_budget.py b/dm/tools/tests/test_crysis_stream_budget.py
+new file mode 100644
+index 00000000..46c3b68d
+--- /dev/null
++++ b/dm/tools/tests/test_crysis_stream_budget.py
+@@ -0,0 +1,64 @@
++"""Crysis Remastered's file threads with requests left over because the streaming memory was used up: the emitted stub run on ARM64, without game files.
++
++Optional dependency: unicorn. On macOS its JIT needs execution outside the sandbox.
++"""
++import importlib.util
++from pathlib import Path
++import struct
++import sys
++import types
++import unittest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++try:
++    import unicorn as uc
++    from unicorn import arm64_const as arm
++except ImportError:
++    uc = arm = None
++
++spec = importlib.util.spec_from_file_location('crysis_patches', Path(__file__).resolve().parents[2] / 'games/0100E66010ADE000/patches.py')
++patch = importlib.util.module_from_spec(spec); spec.loader.exec_module(patch)
++SITE, RET = 0x2620a1c, 0xd65f03c0
++
++
++@unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
++class StreamBudget(unittest.TestCase):
++    base, area, thread, stack, event = 0x8000000, 0x7000000, 0x20000000, 0x21000000, 0x2000022c
++
++    def setUp(self):
++        self.u = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
++        for a, n in ((self.base, 0x2b00000), (self.area, 0x10000), (self.thread, 0x1000), (self.stack, 0x10000)): self.u.mem_map(a, n)
++        self.cursor = self.area - self.base; self.sites = {}
++        patch.stream_budget(types.SimpleNamespace(here=lambda: self.cursor, emit=self.emit, site=self.sites.__setitem__, put=self.put))
++        for a in (patch.wait_event, patch.sleep_thread): self.word(a, RET)
++
++    def word(self, off, w): self.u.mem_write(self.base + off, struct.pack('<I', w))
++    def emit(self, w): self.word(self.cursor, w); self.cursor += 4
++    def put(self, off, words, why):
++        for i, w in enumerate(words): self.word(off + 4 * i, w)
++
++    def run_site(self, begin, end):
++        calls = []
++        self.u.mem_write(self.thread + 0x198, struct.pack('<QQ', begin, end))
++        keep = [r for r in range(arm.UC_ARM64_REG_X10, arm.UC_ARM64_REG_X28 + 1) if r != arm.UC_ARM64_REG_X19]
++        for r in keep: self.u.reg_write(r, r * 0x101)
++        self.u.reg_write(arm.UC_ARM64_REG_X19, self.thread); self.u.reg_write(arm.UC_ARM64_REG_X0, self.event)
++        self.u.reg_write(arm.UC_ARM64_REG_SP, self.stack + 0x8000)
++        def seen(u, a, n, d):
++            if a - self.base in (patch.wait_event, patch.sleep_thread): calls.append((a - self.base, u.reg_read(arm.UC_ARM64_REG_X0)))
++            if a == self.base + SITE + 4: u.emu_stop()
++        h = self.u.hook_add(uc.UC_HOOK_CODE, seen)
++        try: self.u.emu_start(self.base + SITE, 0, count=50)
++        finally: self.u.hook_del(h)
++        self.assertEqual(self.u.reg_read(arm.UC_ARM64_REG_PC), self.base + SITE + 4)
++        self.assertEqual([self.u.reg_read(r) for r in keep], [r * 0x101 for r in keep])
++        self.assertEqual(self.u.reg_read(arm.UC_ARM64_REG_X19), self.thread); self.assertEqual(self.u.reg_read(arm.UC_ARM64_REG_SP), self.stack + 0x8000)
++        return calls
++
++    def test_the_site_is_the_wait(self): self.assertEqual(self.sites, {SITE: struct.pack('<I', patch.BL(SITE, patch.wait_event)).hex()})
++    def test_empty_list_waits_for_the_event(self): self.assertEqual(self.run_site(0x735b50d5c0, 0x735b50d5c0), [(patch.wait_event, self.event)])
++    def test_left_over_requests_are_looked_at_again(self):
++        for n in (1, 14): self.assertEqual(self.run_site(0x735b50d5c0, 0x735b50d5c0 + 8 * n), [(patch.sleep_thread, 5_000_000)])
++
++
++if __name__ == '__main__': unittest.main()
+diff --git a/dm/tools/tests/test_crysis_thread_end.py b/dm/tools/tests/test_crysis_thread_end.py
+new file mode 100644
+index 00000000..718a0a11
+--- /dev/null
++++ b/dm/tools/tests/test_crysis_thread_end.py
+@@ -0,0 +1,63 @@
++"""Crysis Remastered: the end of a thread that is on the list of ended threads already: the emitted stub run on ARM64, without game files.
++
++Optional dependency: unicorn. On macOS its JIT needs execution outside the sandbox.
++"""
++import importlib.util
++from pathlib import Path
++import struct
++import sys
++import types
++import unittest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++try:
++    import unicorn as uc
++    from unicorn import arm64_const as arm
++except ImportError:
++    uc = arm = None
++
++spec = importlib.util.spec_from_file_location('crysis_patches', Path(__file__).resolve().parents[2] / 'games/0100E66010ADE000/patches.py')
++patch = importlib.util.module_from_spec(spec); spec.loader.exec_module(patch)
++RET = 0xd65f03c0
++
++
++@unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
++class ThreadEnd(unittest.TestCase):
++    base, area, thread, stack = 0x8000000, 0x7000000, 0x20000000, 0x21000000
++
++    def setUp(self):
++        self.u = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
++        for a, n in ((self.base, 0x3000000), (self.area, 0x10000), (self.thread, 0x1000), (self.stack, 0x10000)): self.u.mem_map(a, n)
++        self.cursor = self.area - self.base; self.sites = {}
++        patch.thread_ends(types.SimpleNamespace(here=lambda: self.cursor, emit=self.emit, site=self.sites.__setitem__, put=self.put))
++        self.word(patch.end_thread, RET)
++
++    def word(self, off, w): self.u.mem_write(self.base + off, struct.pack('<I', w))
++    def emit(self, w): self.word(self.cursor, w); self.cursor += 4
++    def put(self, off, words, why):
++        for i, w in enumerate(words): self.word(off + 4 * i, w)
++
++    def run_site(self, site, thread_id):
++        calls = []; self.u.mem_write(self.thread + 0x48, struct.pack('<q', thread_id))
++        keep = range(arm.UC_ARM64_REG_X9, arm.UC_ARM64_REG_X28 + 1)
++        for r in keep: self.u.reg_write(r, r * 0x101)
++        self.u.reg_write(arm.UC_ARM64_REG_X0, self.thread); self.u.reg_write(arm.UC_ARM64_REG_SP, self.stack + 0x8000)
++
++        def seen(u, a, n, d):
++            if a == self.base + patch.end_thread: calls.append(u.reg_read(arm.UC_ARM64_REG_X0))
++            if a == self.base + site + 4: u.emu_stop()
++        h = self.u.hook_add(uc.UC_HOOK_CODE, seen)
++        try: self.u.emu_start(self.base + site, 0, count=50)
++        finally: self.u.hook_del(h)
++        self.assertEqual(self.u.reg_read(arm.UC_ARM64_REG_PC), self.base + site + 4)
++        self.assertEqual([self.u.reg_read(r) for r in keep], [r * 0x101 for r in keep]); self.assertEqual(self.u.reg_read(arm.UC_ARM64_REG_SP), self.stack + 0x8000)
++        return calls
++
++    def test_the_sites_are_the_calls(self): self.assertEqual(self.sites, {s: struct.pack('<I', patch.BL(s, patch.end_thread)).hex() for s in patch.end_sites})
++    def test_a_running_thread_ends_as_before(self):
++        for s in patch.end_sites: self.assertEqual(self.run_site(s, 0x1025), [self.thread])
++    def test_a_thread_on_the_list_is_left_alone(self):
++        for s in patch.end_sites: self.assertEqual(self.run_site(s, -1), [])
++
++
++if __name__ == '__main__': unittest.main()
+diff --git a/dm/tools/tests/test_lock_release.py b/dm/tools/tests/test_lock_release.py
+new file mode 100644
+index 00000000..ec1fdb45
+--- /dev/null
++++ b/dm/tools/tests/test_lock_release.py
+@@ -0,0 +1,54 @@
++"""lock_release.py: which stores of zero get a barrier, and what the patch area holds for them."""
++from pathlib import Path
++import struct
++import sys
++import types
++import unittest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import lock_release as lr
++from nso_asm import B
++
++NOP, RET = 0xd503201f, 0xd65f03c0
++LDXR, STXR = 0x885f7ec9, 0x88097ec8                  # ldxr w9,[x22]; stxr w9,w8,[x22]
++CBNZ = 0x35000049                                     # cbnz w9,+8
++ZERO, ZERO_FIELD = 0xb90002df, 0xb90012df             # str wzr,[x22]; str wzr,[x22,#0x10]
++TAKE = [LDXR, CBNZ, STXR, 0x35ffffa9]
++
++
++class LockRelease(unittest.TestCase):
++    def find(self, *functions):
++        w = []; starts = []
++        for f in functions: starts.append(4 * len(w)); w += f
++        return lr.sites(tuple(w), starts)
++
++    def test_stores_of_a_function_that_takes_a_lock(self):
++        self.assertEqual(self.find([NOP, ZERO, RET], TAKE + [ZERO, ZERO_FIELD, RET], [ZERO, RET]), ([12], [28, 32]))
++
++    def test_the_ordered_pair_is_the_same(self):
++        self.assertEqual(self.find([LDXR | 0x8000, CBNZ, STXR | 0x8000, 0x35ffffa9, ZERO, RET]), ([0], [16]))
++
++    def test_other_ways_to_take_a_lock(self):
++        compare = [LDXR, 0x7100013f, 0x54000061, STXR]      # cmp w9,#0; b.ne
++        register = [LDXR, 0x6b1f013f, 0x54000061, STXR]     # cmp w9,wzr; b.ne
++        swap = [LDXR, 0x880a7ec8, 0x35ffffca]               # stxr w10,w8,[x22]; cbnz w10
++        for take in (compare, register, swap): self.assertEqual(self.find(take + [ZERO, RET]), ([0], [4 * len(take)]))
++
++    def test_a_counter_is_no_lock(self):
++        self.assertEqual(self.find([LDXR, 0x11000529, 0x880a7ec9, 0x35ffffaa, ZERO, RET]), ([], []))       # add w9,w9,#1
++
++    def test_what_is_left_alone(self):
++        self.assertEqual(self.find(TAKE + [0xb90003ff, 0xb900025f, 0xb90002c8, 0xf90002df, 0x390002df, RET]), ([0], []))   # the stack, x18, a register, 64 bits, a byte
++
++    def test_the_patch_area(self):
++        w = TAKE + [ZERO, ZERO_FIELD, RET]; area, put, checked = [], {}, {}
++        ctx = types.SimpleNamespace(text_end=4 * len(w), starts=[0], orig_words=lambda o, n: w[o // 4:o // 4 + n], here=lambda: 0x1000 + 4 * len(area), emit=area.append,
++                                    site=checked.__setitem__, put=lambda o, words, why: put.__setitem__(o, words))
++        with self.assertRaises(AssertionError): lr.order(ctx, 1, 3)
++        lr.order(ctx, 1, 2)
++        self.assertEqual(checked, {16: struct.pack('<I', ZERO).hex(), 20: struct.pack('<I', ZERO_FIELD).hex()})
++        self.assertEqual(put, {16: [B(16, 0x1000)], 20: [B(20, 0x100c)]})
++        self.assertEqual(area, [lr.DMB_ISH, ZERO, B(0x1008, 20), lr.DMB_ISH, ZERO_FIELD, B(0x1014, 24)])
++
++
++if __name__ == '__main__': unittest.main()
